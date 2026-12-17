@@ -13,7 +13,7 @@ Verifies:
        - LevelRampGear       v1.0.2 (twosided step catch, positive ramp catch, spike/NaN 0 FP, ceiling guard)
   6. O(1) Streaming Throughput Check
 
-Run:  python3 test_certification.py
+Run:  python3 tests/test_certification.py
 Exit code 0 = BATTLE CERTIFIED.
 """
 from __future__ import annotations
@@ -23,7 +23,7 @@ import sys
 import time
 import numpy as np
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
 
 from tsunami_gear import TsunamiBandpassGear, CoincidenceGate, MeteoCrossGate, CoastAlertFusion, VERSION as TSUNAMI_V

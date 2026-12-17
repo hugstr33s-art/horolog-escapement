@@ -15,6 +15,8 @@ A standalone, causal, O(1)-per-tick signal-connection diagnostic engine and ocea
 
 See the [repository map](REPOSITORY_MAP.md) for the full module catalog, test entry point, and versioning notes.
 
+Run the certification suite with `python3 tests/test_certification.py`.
+
 ## Verified Real-World Ocean Audits (Zero Retuning)
 
 ### Problem #4 — 1-Minute Tsunami Separation (`TsunamiBandpassGear v7.6.0`)
