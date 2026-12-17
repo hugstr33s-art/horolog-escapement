@@ -1,6 +1,6 @@
 {
   "name": "Horolog Escapement",
-  "version": "7.1.0",
+  "version": "9.1.0",
   "license": "MIT",
   "description": "Standalone, pure mathematical gearing signal-connection diagnostic engine (batch + multi-gear causal streaming) for humans and AI agents. Pure NumPy + Python stdlib.",
   "thresholds": {
