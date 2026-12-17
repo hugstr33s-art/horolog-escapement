@@ -31,6 +31,8 @@ from compound_flood_gear import CompoundFloodGear, VERSION as COMPOUND_V
 from level_ramp_gear import LevelRampGear, VERSION as RAMP_V
 from cross_channel_gear import CrossChannelGear, VERSION as CROSS_V
 from seasonal_river_gear import SeasonalRiverGear, VERSION as RIVER_V
+from nexrad_pure import haversine_km, polar_to_latlon
+from tornado_vortex_gear import TornadoVortexGear, VortexTracker, wrapped_diff, find_tds_in_pair, project_eta, VERSION as TORNADO_V
 
 BANNED_IMPORTS = {
     "torch", "tensorflow", "keras", "jax", "sklearn", "scipy",
@@ -52,7 +54,8 @@ def test_pure_math_imports():
     py_files = sorted(f for f in os.listdir(HERE) if f.endswith(".py") and f != os.path.basename(__file__))
     bad = []
     for fn in py_files:
-        src = open(os.path.join(HERE, fn), "r", encoding="utf-8", errors="ignore").read()
+        with open(os.path.join(HERE, fn), "r", encoding="utf-8", errors="ignore") as _fh:
+            src = _fh.read()
         tree = ast.parse(src, filename=fn)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -424,9 +427,114 @@ def test_throughput():
     check("7. Streaming throughput (5,000 stations x 200 ticks)", rate >= 500_000, f"{rate:,.0f} station-ticks/s ({dt_s:.3f}s)")
 
 
+
+def test_tornado_vortex_gear():
+    from datetime import datetime, timedelta, timezone
+    # 9a. Nyquist-immune wrapped azimuthal shear kills flat background wind wraps
+    d_wrap = wrapped_diff(np.array([-29.9], dtype=np.float32), np.array([29.9], dtype=np.float32), 30.0)
+    check("9a. TornadoVortexGear Nyquist flat-wind wrap immunity", abs(float(d_wrap[0]) - 0.2) < 0.05, f"dv_wrap={float(d_wrap[0]):.3f} m/s")
+
+    # 9b. Synthetic 3D vertically-coupled Rankine vortex localization (< 2 km GPS error)
+    rlat, rlon = 37.0, -88.0
+    n_rays, n_gates = 720, 400
+    az = np.linspace(0.0, 359.5, n_rays, dtype=np.float32)
+    rng_km = np.arange(n_gates, dtype=np.float32) * 0.25 + 0.5
+    tgt_r, tgt_az = 40.0, 180.0
+    tgt_lat, tgt_lon = polar_to_latlon(rlat, rlon, tgt_r, tgt_az)
+
+    def make_vortex_sweep(elev_deg, elev_num, with_vortex=True, with_tds=False, v_spread=26.0):
+        vel = np.full((n_rays, n_gates), 2.0, dtype=np.float32)
+        ref = np.full((n_rays, n_gates), 48.0, dtype=np.float32)
+        rho = np.full((n_rays, n_gates), 0.98, dtype=np.float32)
+        if with_vortex:
+            gi0 = int(round((tgt_r - 0.5) / 0.25))
+            ri0 = int(round(tgt_az / 0.5))
+            for dr in range(-5, 6):
+                r_idx = (ri0 + dr) % n_rays
+                # Cyclonic couplet: lower az inbound (-), higher az outbound (+)
+                val = np.clip(dr * (v_spread / 3.0), -v_spread / 2.0, v_spread / 2.0)
+                vel[r_idx, max(0, gi0 - 4):min(n_gates, gi0 + 5)] = val
+                ref[r_idx, max(0, gi0 - 4):min(n_gates, gi0 + 5)] = 58.0
+        if with_tds:
+            gi0 = int(round((tgt_r - 0.5) / 0.25))
+            ri0 = int(round(tgt_az / 0.5))
+            for dr in range(-2, 3):
+                rho[(ri0 + dr) % n_rays, gi0 - 2:gi0 + 3] = 0.35
+                ref[(ri0 + dr) % n_rays, gi0 - 2:gi0 + 3] = 60.0
+        return {
+            "elev_num": elev_num, "elev_deg": elev_deg,
+            "time": datetime(2024, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+            "azimuth": az,
+            "moments": {
+                "REF": {"data": ref, "first_gate_m": 500.0, "gate_size_m": 250.0},
+                "VEL": {"data": vel, "first_gate_m": 500.0, "gate_size_m": 250.0},
+                "RHO": {"data": rho, "first_gate_m": 500.0, "gate_size_m": 250.0},
+            },
+        }
+
+    vol = {"station": "KTST", "time": datetime(2024, 1, 1, 0, 0, 0, tzinfo=timezone.utc), "sweeps": [
+        make_vortex_sweep(0.5, 1, True, True, 28.0),
+        make_vortex_sweep(1.3, 3, True, False, 26.0),
+        make_vortex_sweep(1.8, 5, True, False, 24.0),
+    ]}
+    tvg = TornadoVortexGear()
+    res = tvg.analyze_volume(vol, rlat, rlon)
+    ok_pre = len(res) == 1 and len(res[0]["pre_tor"]) >= 1
+    err_km = haversine_km(res[0]["pre_tor"][0]["lat"], res[0]["pre_tor"][0]["lon"], tgt_lat, tgt_lon) if ok_pre else 999.0
+    check("9b. TornadoVortexGear 3D coupled vortex (< 2 km GPS)", ok_pre and err_km < 2.0, f"err={err_km:.2f} km")
+
+    # 9c. Active TDS confirmed vs drifting non-rotating fallout plume rejected
+    sw_active = make_vortex_sweep(0.5, 1, True, True, 30.0)
+    sw_plume = make_vortex_sweep(0.5, 1, True, True, 6.0)
+    c_act = find_tds_in_pair(sw_active, sw_active, rlat, rlon)
+    c_plm = find_tds_in_pair(sw_plume, sw_plume, rlat, rlon)
+    check("9c. TornadoVortexGear TDS active vs fallout plume", len(c_act) >= 1 and len(c_plm) == 0, f"active={len(c_act)}, plume={len(c_plm)}")
+
+    # 9d. Quiet uniform sweep produces zero false alerts
+    vol_q = {"station": "KTST", "time": datetime(2024, 1, 1, 0, 0, 0, tzinfo=timezone.utc), "sweeps": [
+        make_vortex_sweep(0.5, 1, False, False),
+        make_vortex_sweep(1.3, 3, False, False),
+        make_vortex_sweep(1.8, 5, False, False),
+    ]}
+    res_q = tvg.analyze_volume(vol_q, rlat, rlon)
+    q_ok = len(res_q) == 1 and len(res_q[0]["pre_tor"]) == 0 and len(res_q[0]["tds"]) == 0
+    check("9d. TornadoVortexGear quiet sweep 0 false alerts", q_ok, f"pre={len(res_q[0]['pre_tor'])}, tds={len(res_q[0]['tds'])}")
+
+    # 9e. VortexTracker fuses PRE-TOR + TDS, confirms at age>=2, guards <2m jitter speed
+    vt = VortexTracker()
+    t0 = datetime(2024, 1, 1, 1, 0, 0, tzinfo=timezone.utc)
+    p1 = [{"lat": 36.50, "lon": -89.00, "shear_e3": 16.0, "dv_ms": 26.0, "vert_layers": 3}]
+    d1 = [{"lat": 36.505, "lon": -88.995, "rho_min": 0.30, "gates": 12, "vel_pp": 50.0}]
+    a1 = vt.update(t0, p1, d1)
+    a1_conf, a1_tier, a1_id = a1[0]["confirmed"], a1[0]["tier"], a1[0]["id"]
+    # 30s jitter update should NOT spike speed > 0
+    p2 = [{"lat": 36.515, "lon": -88.990, "shear_e3": 18.0, "dv_ms": 28.0, "vert_layers": 3}]
+    a2 = vt.update(t0 + timedelta(seconds=30), p2, [])
+    a2_conf, a2_spd = a2[0]["confirmed"], a2[0]["speed_kmh"]
+    # 4 min update should compute realistic speed and stay confirmed
+    p3 = [{"lat": 36.540, "lon": -88.960, "shear_e3": 22.0, "dv_ms": 30.0, "vert_layers": 4}]
+    d3 = [{"lat": 36.540, "lon": -88.960, "rho_min": 0.25, "gates": 25, "vel_pp": 55.0}]
+    a3 = vt.update(t0 + timedelta(minutes=4), p3, d3)
+    ok_9e = (
+        len(a1) == 1 and not a1_conf and a1_tier == "CANDIDATE"
+        and len(a2) == 1 and a2_conf and a2_spd == 0.0
+        and len(a3) == 1 and a3[0]["id"] == a1_id and a3[0]["tier"] == "TORNADO_DEBRIS_CONFIRMED"
+        and 30.0 <= a3[0]["speed_kmh"] <= 140.0 and a3[0]["shear_trend_e3_per_min"] > 0.0
+    )
+    check("9e. VortexTracker persistence + jitter guard", ok_9e,
+          f"spd={a3[0]['speed_kmh']:.1f}km/h, dshr={a3[0]['shear_trend_e3_per_min']:.2f}/m, tier={a3[0]['tier']}")
+
+    # 9f. project_eta dead-reckoning accuracy
+    eta = project_eta([(t0, 36.50, -89.00), (t0 + timedelta(minutes=30), 36.70, -88.70)], 36.90, -88.40)
+    ok_9f = eta is not None and 25.0 <= eta["eta_minutes"] <= 35.0 and eta["speed_mph"] > 20.0
+    check("9f. TornadoVortexGear project_eta math", ok_9f,
+          f"eta={eta['eta_minutes']:.1f}m, {eta['speed_mph']:.1f}mph@{eta['bearing_deg']:.0f}°")
+
+
+
 def main():
     print("=" * 84)
-    print(f"HOROLOG ESCAPEMENT BATTLE CERTIFICATION (Tsunami {TSUNAMI_V} | Compound {COMPOUND_V} | Ramp {RAMP_V} | Cross {CROSS_V} | River {RIVER_V})")
+    print(f"HOROLOG ESCAPEMENT BATTLE CERTIFICATION (Tsunami {TSUNAMI_V} | Compound {COMPOUND_V} | Ramp {RAMP_V} | Cross {CROSS_V} | River {RIVER_V} | Tornado {TORNADO_V})")
     print("=" * 84)
     test_pure_math_imports()
     test_tsunami_gear()
@@ -435,6 +543,7 @@ def main():
     test_cross_channel_gear()
     test_seasonal_river_gear()
     test_coast_alert_fusion()
+    test_tornado_vortex_gear()
     test_throughput()
     print("-" * 84)
     print(f"VERDICT: {len(RESULTS)}/{len(RESULTS)} CHECKS PASSED — BATTLE CERTIFIED")
