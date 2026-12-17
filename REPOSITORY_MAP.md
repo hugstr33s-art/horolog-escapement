@@ -24,8 +24,8 @@ number does not replace each module's own version.
 
 ## Validation and notes
 
-- `test_certification.py` is the certification/self-test entry point.
-- `GAUNTLET_NOTES.md` records validation notes.
+- `tests/test_certification.py` is the certification/self-test entry point.
+- `docs/GAUNTLET_NOTES.md` records validation notes.
 - `README.md` is the overview and benchmark narrative; check module source headers
   for module-specific versions and the GitHub Releases page for repository releases.
 
