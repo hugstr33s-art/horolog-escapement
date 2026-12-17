@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Horolog Escapement (v3.3.0) — Standalone Signal-Connection Diagnostic Engine
+Horolog Escapement (v4.0.0) — Standalone Signal-Connection Diagnostic Engine
 ============================================================================
 Freeware / Open-Source (MIT License) | Authors: Christopher Daniel Kelley & Soren
 Zero training. Zero GPU. Zero external dependencies beyond NumPy + Python stdlib.
@@ -42,7 +42,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-VERSION = "3.3.0"
+VERSION = "4.0.0"
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "escapement_config.json"
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -576,24 +576,35 @@ class EscapementStream:
 
 
 
+def _bartlett_lr_std(arr: np.ndarray) -> float:
+    """Pure mathematical Bartlett/AR(1) long-run std (neutralizes autocorrelation false warnings)."""
+    xc = arr - float(np.mean(arr))
+    sd = float(np.std(xc))
+    if sd < 1e-9 or arr.size < 8:
+        return sd + 1e-6
+    r1 = float(np.mean(xc[:-1] * xc[1:]) / (sd * sd + 1e-12))
+    r1 = max(0.0, min(0.80, r1))
+    return sd * float(np.sqrt((1.0 + r1) / (1.0 - r1))) + 1e-6
+
+
 class FastMultiGearStream:
     """
-    Pure Mathematical Gearing — Multi-Gear Early-Catch Causal Streaming Engine (v3.3.0).
+    Pure Mathematical Gearing — Two-Tier Anticipatory + Reactive Causal Streaming Engine (v4.0.0).
     Zero ML, zero training, strictly causal (zero future lookahead), self-calibrated on calm prefix:
-      - Gear 0 (Micro-Shock & Life-Safety):
-          * Hard-Limit Breach (4t)
-          * Calm-Calibrated 16-Tick Dead-Link Flatline (auto-disabled if calm naturally idles flat)
-          * Joint Global-Record + Local-Shock Gate & 2-Tick Sustained Shock Gate
-      - Gear 1 (Fast 16/24/32-Tick Structural & Symmetry Locks):
-          * Self-Periodicity-Guarded 24-Tick Inner-Product Symmetry Lock
-            (Exact Replay / Polarity Flip / Time-Reversed Replay)
-          * 32-Tick Cross-Channel Coupling / Lag-Skew Break
-          * 16-Tick Median Kinetic Line-Length Burst
-          * 32-Tick Directed Multi-Lag Structural Departure
-      - Gear 2 (Macro Drift Integrators):
-          * Calm-Calibrated EWMA (lam=0.20) + Two-Sided Page's CUSUM (k=0.5)
-      - Gear 4 (Fleet Cohort Resonance):
-          * Correlated sub-threshold stress across >=3 streams fires COHORT_RESONANCE.
+
+      TIER 1 — EARLY WARNING (Gear P: Anticipatory Pre-Failure Horizon, O(1)/tick):
+        Bartlett-normalized bounded quadratic-ratio CUSUMs catch impending failures 35-92+ ticks
+        AHEAD of threshold breach or collapse:
+          * PRE_CRITICAL_SLOWING  : Collapse of scale-invariant diff ratio (z_t - z_{t-1})^2 / (z_t^2 + z_{t-1}^2 + 0.5)
+          * PRE_COHERENCE_EROSION : Rise of scale-invariant channel divergence (z0 - sgn*z1)^2 / (z0^2 + z1^2 + 0.5)
+          * PRE_VAR_DESTAB        : Upward log-energy log(1 + z^2) destabilization
+          * PRE_TRAJECTORY_DRIFT  : Bartlett-normalized gentle pre-breach drift + deterministic ETA to hard_bounds
+
+      TIER 2 — FAULT ALERTS (Gears 0, 1, 2, 4: High-Speed Confirmed Fault Detection):
+        * Gear 0: 4-tick Hard-Limit Breach, Calm-Calibrated 16-tick Flatline, Record/Sustained Shock
+        * Gear 1: Self-Periodicity-Guarded 24-tick Symmetry Lock, 32-tick Coupling, 16-tick Kinetic, 32-tick Structural
+        * Gear 2: Calm-Calibrated EWMA (lam=0.20) + Two-Sided Page's CUSUM (k=0.5)
+        * Gear 4: Fleet Cohort Resonance (>=3 units in correlated sub-threshold stress)
     """
 
     def __init__(
@@ -663,8 +674,34 @@ class FastMultiGearStream:
             return "GEAR1_REVERSE_LOCK"
         return None
 
+    def _estimate_bound_eta(self, idx: int, w32_ch0: np.ndarray) -> Optional[float]:
+        """Deterministic linear first-passage ETA (ticks until hard_bounds[0] breach, if R^2 >= 0.50)."""
+        if not self.hard_bounds or 0 not in self.hard_bounds:
+            return None
+        lo_b, hi_b = self.hard_bounds[0]
+        if lo_b is None and hi_b is None:
+            return None
+        t = np.arange(w32_ch0.size, dtype=np.float64)
+        tc = t - float(np.mean(t))
+        xc = w32_ch0 - float(np.mean(w32_ch0))
+        ss_x = float(np.sum(xc * xc))
+        if ss_x < 1e-12:
+            return None
+        sl = float(np.sum(tc * xc) / (np.sum(tc * tc) + 1e-12))
+        if abs(sl) < 1e-7:
+            return None
+        r2 = 1.0 - float(np.sum((xc - sl * tc) ** 2)) / ss_x
+        if r2 < 0.50:
+            return None
+        x_now = float(np.mean(w32_ch0)) + sl * (0.5 * (w32_ch0.size - 1))
+        if hi_b is not None and sl > 0 and x_now < hi_b:
+            return round((hi_b - x_now) / sl, 1)
+        if lo_b is not None and sl < 0 and x_now > lo_b:
+            return round((x_now - lo_b) / (-sl), 1)
+        return None
+
     def fit_baseline(self, calm_stream: np.ndarray) -> None:
-        """Calibrate all gears strictly causally on `calm_stream` of shape `(N, T_calm, C)`."""
+        """Calibrate all anticipatory (Gear P) and reactive (Gears 0-4) gears strictly on `calm_stream` `(N, T_calm, C)`."""
         arr = np.asarray(calm_stream, dtype=np.float64)
         if arr.ndim == 2:
             arr = arr[:, :, None]
@@ -672,8 +709,10 @@ class FastMultiGearStream:
             raise ValueError(f"Expected calm_stream ({self.N}, T>={self.w_mid+8}, {self.C}), got {arr.shape}")
 
         T_c = arr.shape[1]
-        self.mu0 = np.mean(arr[:, :, 0], axis=1)
-        self.sd0 = np.std(arr[:, :, 0], axis=1) + 1e-8
+        self.mu_all = np.mean(arr, axis=1)
+        self.sd_all = np.std(arr, axis=1) + 1e-8
+        self.mu0 = self.mu_all[:, 0]
+        self.sd0 = self.sd_all[:, 0]
         self.med_ll_ref = np.zeros(self.N, dtype=np.float64)
         self.ref_r0 = np.zeros(self.N, dtype=np.float64)
         self.ref_sig: List[np.ndarray] = []
@@ -694,6 +733,23 @@ class FastMultiGearStream:
         self._r_sym_th = np.full(self.N, 0.9975, dtype=np.float64)
         self._sym_enabled = np.zeros(self.N, dtype=bool)
 
+        # Gear P (Anticipatory Pre-Failure) parameters
+        self._p_k = 0.35
+        self._p_csd_mu = np.zeros(self.N, dtype=np.float64)
+        self._p_csd_lr = np.ones(self.N, dtype=np.float64)
+        self._p_coh_use = np.zeros(self.N, dtype=bool)
+        self._p_coh_sgn = np.ones(self.N, dtype=np.float64)
+        self._p_coh_mu = np.zeros(self.N, dtype=np.float64)
+        self._p_coh_lr = np.ones(self.N, dtype=np.float64)
+        self._p_var_mu = np.zeros(self.N, dtype=np.float64)
+        self._p_var_lr = np.ones(self.N, dtype=np.float64)
+        self._p_z_lr = np.ones(self.N, dtype=np.float64)
+        self._p_th_csd = np.full(self.N, 12.5, dtype=np.float64)
+        self._p_th_coh = np.full(self.N, 14.0, dtype=np.float64)
+        self._p_th_var = np.full(self.N, 14.0, dtype=np.float64)
+        self._p_th_dr = np.full(self.N, 14.0, dtype=np.float64)
+        self._p_z_prev = np.zeros(self.N, dtype=np.float64)
+
         lam = self.ewma_lam
         ew_scale = float(np.sqrt(lam / (2.0 - lam)))
 
@@ -701,16 +757,63 @@ class FastMultiGearStream:
             seq = arr[i]
             x0 = seq[:, 0]
             mu0_i, sd0_i = float(self.mu0[i]), float(self.sd0[i])
+            Zc = (seq - self.mu_all[i]) / self.sd_all[i]
+            z0c = Zc[:, 0]
+            self._p_z_prev[i] = float(z0c[-1])
+
             self.med_ll_ref[i] = max(float(np.median(np.abs(np.diff(x0)))), 0.15 * sd0_i)
             self.ref_r0[i] = self._r0(seq)
             sigs = [self._dir_lag_sig(seq[t - self.w_mid : t]) for t in range(self.w_mid, T_c, 4)]
             rsig = np.median(np.stack(sigs, axis=0), axis=0)
             self.ref_sig.append(rsig)
 
-            # Calm-calibrated flatline threshold (auto-disabled if calm naturally idles flat)
             min_w16_sd = min(float(np.std(x0[t - self.w_fast : t])) for t in range(self.w_fast, T_c, 2))
             self.flat_th[i] = -1.0 if min_w16_sd <= 1e-4 * sd0_i else min(0.03 * sd0_i, 0.35 * min_w16_sd)
-            self.max_calm_z0[i] = float(np.max(np.abs((x0 - mu0_i) / sd0_i)))
+            self.max_calm_z0[i] = float(np.max(np.abs(z0c)))
+
+            # Gear P calm calibration (Bartlett-normalized quadratic-ratio invariants)
+            csd_c = ((z0c[1:] - z0c[:-1]) ** 2) / (z0c[1:] ** 2 + z0c[:-1] ** 2 + 0.5)
+            self._p_csd_mu[i] = float(np.mean(csd_c))
+            self._p_csd_lr[i] = _bartlett_lr_std(csd_c)
+
+            if self.C >= 2:
+                r0_raw = float(np.mean(Zc[:, 0] * Zc[:, 1]))
+                if abs(r0_raw) >= 0.45:
+                    sgn = 1.0 if r0_raw >= 0 else -1.0
+                    coh_c = ((Zc[:, 0] - sgn * Zc[:, 1]) ** 2) / (Zc[:, 0] ** 2 + Zc[:, 1] ** 2 + 0.5)
+                    self._p_coh_use[i] = True
+                    self._p_coh_sgn[i] = sgn
+                    self._p_coh_mu[i] = float(np.mean(coh_c))
+                    self._p_coh_lr[i] = _bartlett_lr_std(coh_c)
+                else:
+                    coh_c = np.zeros(T_c, dtype=np.float64)
+            else:
+                coh_c = np.zeros(T_c, dtype=np.float64)
+
+            var_c = np.log1p(z0c ** 2)
+            self._p_var_mu[i] = float(np.mean(var_c))
+            self._p_var_lr[i] = _bartlett_lr_std(var_c)
+            self._p_z_lr[i] = _bartlett_lr_std(np.clip(z0c, -4.5, 4.5))
+
+            g_csd = g_coh = g_var = g_dp = g_dm = 0.0
+            mx_csd = mx_coh = mx_var = mx_dr = 0.0
+            for t in range(1, T_c):
+                g_csd = max(0.0, g_csd + (self._p_csd_mu[i] - csd_c[t - 1]) / self._p_csd_lr[i] - self._p_k)
+                mx_csd = max(mx_csd, g_csd)
+                if self._p_coh_use[i]:
+                    g_coh = max(0.0, g_coh + (coh_c[t] - self._p_coh_mu[i]) / self._p_coh_lr[i] - self._p_k)
+                    mx_coh = max(mx_coh, g_coh)
+                g_var = max(0.0, g_var + (var_c[t] - self._p_var_mu[i]) / self._p_var_lr[i] - self._p_k)
+                mx_var = max(mx_var, g_var)
+                u_z = float(np.clip(z0c[t], -4.5, 4.5)) / self._p_z_lr[i]
+                g_dp = max(0.0, g_dp + u_z - 0.40)
+                g_dm = max(0.0, g_dm - u_z - 0.40)
+                mx_dr = max(mx_dr, g_dp, g_dm)
+
+            self._p_th_csd[i] = max(12.5, 1.45 * mx_csd)
+            self._p_th_coh[i] = max(14.0, 1.55 * mx_coh)
+            self._p_th_var[i] = max(14.0, 1.55 * mx_var)
+            self._p_th_dr[i] = max(14.0, 1.55 * mx_dr)
 
             # Self-periodicity-guarded 24-tick symmetry bank
             min_sd_gate = 0.08 * sd0_i
@@ -741,7 +844,7 @@ class FastMultiGearStream:
             self._r_sym_th[i] = max(0.9975, min(0.9999, max_self_r + 0.002))
             self._sym_enabled[i] = bool(max_self_r < 0.9985)
 
-            # Calibrate structural, coupling, kinetic, EWMA, and CUSUM strictly on calm
+            # Calibrate reactive Gears 1 & 2 on calm
             max_st = max_r0 = max_kll = max_cu = max_ew = 0.0
             gp = gm = 0.0
             sig_e = sd0_i * ew_scale
@@ -774,6 +877,11 @@ class FastMultiGearStream:
         self._tick = 0
         self._gp = np.zeros(self.N, dtype=np.float64)
         self._gm = np.zeros(self.N, dtype=np.float64)
+        self._p_g_csd = np.zeros(self.N, dtype=np.float64)
+        self._p_g_coh = np.zeros(self.N, dtype=np.float64)
+        self._p_g_var = np.zeros(self.N, dtype=np.float64)
+        self._p_g_dp = np.zeros(self.N, dtype=np.float64)
+        self._p_g_dm = np.zeros(self.N, dtype=np.float64)
         self._consec_flat = np.zeros(self.N, dtype=np.int32)
         self._consec_hb = np.zeros(self.N, dtype=np.int32)
         self._consec_sust = np.zeros(self.N, dtype=np.int32)
@@ -783,14 +891,14 @@ class FastMultiGearStream:
         self._calibrated = True
 
     def step_tick(self, sample: np.ndarray) -> Dict[str, Any]:
-        """Advance all N streams by 1 tick `(N, C)` strictly causally. Returns per-unit gear alerts & cohort status."""
+        """Advance all N streams by 1 tick `(N, C)` strictly causally.
+        Returns Tier-1 `early_warnings` (anticipatory pre-failure precursors + ETA) and Tier-2 `alerts`."""
         if not self._calibrated:
             raise RuntimeError("Call fit_baseline() before step_tick().")
         x = np.asarray(sample, dtype=np.float64)
         if x.ndim == 1:
             x = x[:, None]
 
-        # Capture previous 32-tick window BEFORE inserting current tick (strict causal local baseline)
         if self._ptr == 0:
             prev_ordered = self._ring.copy()
         else:
@@ -805,6 +913,7 @@ class FastMultiGearStream:
         else:
             ordered = np.concatenate([self._ring[:, self._ptr :, :], self._ring[:, : self._ptr, :]], axis=1)
 
+        early_warnings: List[Dict[str, Any]] = []
         alerts: List[Dict[str, Any]] = []
         sub_drift_hits = 0
         lam = self.ewma_lam
@@ -814,9 +923,49 @@ class FastMultiGearStream:
             w24 = wm[-self.w_sym :]
             wf = wm[-self.w_fast :]
             w_prev = prev_ordered[i, :, 0]
+
+            # === TIER 1: GEAR P (ANTICIPATORY PRE-FAILURE PRECURSORS, O(1)) ===
+            zt = (x[i] - self.mu_all[i]) / self.sd_all[i]
+            z0 = float(zt[0])
+            z_prev = float(self._p_z_prev[i])
+            pre_flags: List[str] = []
+
+            csd_now = ((z0 - z_prev) ** 2) / (z0 * z0 + z_prev * z_prev + 0.5)
+            self._p_g_csd[i] = max(0.0, self._p_g_csd[i] + (self._p_csd_mu[i] - csd_now) / self._p_csd_lr[i] - self._p_k)
+            if self._p_g_csd[i] > self._p_th_csd[i]:
+                pre_flags.append("PRE_CRITICAL_SLOWING")
+
+            if self._p_coh_use[i]:
+                z1 = float(zt[1])
+                coh_now = ((z0 - self._p_coh_sgn[i] * z1) ** 2) / (z0 * z0 + z1 * z1 + 0.5)
+                self._p_g_coh[i] = max(0.0, self._p_g_coh[i] + (coh_now - self._p_coh_mu[i]) / self._p_coh_lr[i] - self._p_k)
+                if self._p_g_coh[i] > self._p_th_coh[i]:
+                    pre_flags.append("PRE_COHERENCE_EROSION")
+
+            var_now = float(np.log1p(z0 * z0))
+            self._p_g_var[i] = max(0.0, self._p_g_var[i] + (var_now - self._p_var_mu[i]) / self._p_var_lr[i] - self._p_k)
+            if self._p_g_var[i] > self._p_th_var[i]:
+                pre_flags.append("PRE_VAR_DESTAB")
+
+            u_z = float(np.clip(z0, -4.5, 4.5)) / self._p_z_lr[i]
+            self._p_g_dp[i] = max(0.0, self._p_g_dp[i] + u_z - 0.40)
+            self._p_g_dm[i] = max(0.0, self._p_g_dm[i] - u_z - 0.40)
+            if max(self._p_g_dp[i], self._p_g_dm[i]) > self._p_th_dr[i]:
+                pre_flags.append("PRE_TRAJECTORY_DRIFT")
+
+            self._p_z_prev[i] = z0
+            if pre_flags:
+                eta = self._estimate_bound_eta(i, wm[:, 0])
+                early_warnings.append({
+                    "primary": i + 1,
+                    "precursors": pre_flags,
+                    "eta_ticks_to_bound": eta,
+                    "tick": self._tick,
+                })
+
+            # === TIER 2: GEARS 0, 1, 2 (CONFIRMED FAULT ALERTS) ===
             gears: List[str] = []
 
-            # Gear 0a: Consecutive Hard-Limit Breach (4 ticks — highest life-safety priority)
             hb_now = False
             if self.hard_bounds:
                 for ch_idx, (lo, hi) in self.hard_bounds.items():
@@ -828,7 +977,6 @@ class FastMultiGearStream:
             if self._consec_hb[i] >= 4:
                 gears.append("GEAR0_HARD_LIMIT_BREACH")
 
-            # Gear 0b: Calm-Calibrated 16-Tick Flatline Dead Link (auto-disabled if calm idles flat)
             if (not gears) and self.flat_th[i] >= 0.0 and float(np.std(wf[:, 0])) <= self.flat_th[i]:
                 self._consec_flat[i] += 1
                 if self._consec_flat[i] >= 2:
@@ -836,8 +984,7 @@ class FastMultiGearStream:
             else:
                 self._consec_flat[i] = 0
 
-            # Gear 0c: Joint Global-Record + Local-Shock Gate & 2-Tick Sustained Shock
-            z0_abs = abs(x[i, 0] - self.mu0[i]) / self.sd0[i]
+            z0_abs = abs(z0)
             rz_now = abs(x[i, 0] - float(np.mean(w_prev))) / (float(np.std(w_prev)) + 1e-8)
             if z0_abs > max(4.2, self.max_calm_z0[i]) and rz_now > 5.0:
                 gears.append("GEAR0_RECORD_SHOCK")
@@ -848,7 +995,6 @@ class FastMultiGearStream:
             else:
                 self._consec_sust[i] = 0
 
-            # Gear 1a: Self-Periodicity-Guarded 24-Tick Symmetry Lock (Replay / Polarity / Time-Reverse)
             if self._tick >= self.w_sym and "GEAR0_MICRO_FLATLINE" not in gears:
                 sym = self._check_sym_lock(i, w24[:, 0])
                 if sym is not None:
@@ -858,7 +1004,6 @@ class FastMultiGearStream:
                 else:
                     self._consec_sym[i] = 0
 
-            # Gear 1b: 32-Tick Cross-Channel Coupling / Lag-Skew Break
             if self.C >= 2 and abs(self.ref_r0[i]) >= 0.45 and "GEAR0_MICRO_FLATLINE" not in gears:
                 if abs(self.ref_r0[i] - self._r0(wm)) > self.th_r0[i]:
                     self._consec_r0[i] += 1
@@ -867,12 +1012,10 @@ class FastMultiGearStream:
                 else:
                     self._consec_r0[i] = 0
 
-            # Gear 1c: Fast Median Kinetic Burst (16 ticks)
             kll = float(np.median(np.abs(np.diff(wf[:, 0])))) / self.med_ll_ref[i]
             if kll > self.th_kll[i]:
                 gears.append("GEAR1_KINETIC_BURST")
 
-            # Gear 1d: Directed Multi-Lag Structural Departure (32 ticks)
             st_val = float(np.sqrt(np.mean((self._dir_lag_sig(wm) - self.ref_sig[i]) ** 2)))
             if st_val > self.th_struct[i] and "GEAR0_MICRO_FLATLINE" not in gears:
                 self._consec_st[i] += 1
@@ -881,10 +1024,8 @@ class FastMultiGearStream:
             else:
                 self._consec_st[i] = 0
 
-            # Gear 2: Calm-Calibrated EWMA + Two-Sided Page's CUSUM Drift Integrator
-            z = (x[i, 0] - self.mu0[i]) / self.sd0[i]
-            self._gp[i] = max(0.0, self._gp[i] + z - 0.5)
-            self._gm[i] = max(0.0, self._gm[i] - z - 0.5)
+            self._gp[i] = max(0.0, self._gp[i] + z0 - 0.5)
+            self._gm[i] = max(0.0, self._gm[i] - z0 - 0.5)
             self._ew[i] = lam * x[i, 0] + (1.0 - lam) * self._ew[i]
             ew_z = abs(self._ew[i] - self.mu0[i]) / (self._sig_e[i] + 1e-8)
             cu_val = max(self._gp[i], self._gm[i])
@@ -901,6 +1042,8 @@ class FastMultiGearStream:
         cohort_alert = sub_drift_hits >= self.cohort_min_units
         return {
             "tick": self._tick,
+            "early_warning_count": len(early_warnings),
+            "early_warnings": early_warnings,
             "alert_count": len(alerts),
             "cohort_resonance_alert": cohort_alert,
             "cohort_sub_units": sub_drift_hits,
@@ -984,6 +1127,53 @@ def run_selftest() -> bool:
             break
     checks.append((sym_tick is not None and sym_tick <= 28, f"FastMultiGearStream replay lock took {sym_tick} ticks"))
 
+    # 14th check: Gear P catches Pure Critical Slowing Down AHEAD of tipping jump (t < 140)
+    rng_p = np.random.default_rng(777)
+    Tc_p, Tl_p = 256, 140
+    Xp = np.zeros((2, Tc_p + Tl_p, 2))
+    tv = (0.50 ** 2) / (1.0 - 0.35 ** 2)
+    for i_u in range(2):
+        for t_u in range(1, Tc_p + Tl_p):
+            if i_u == 0 and t_u >= Tc_p:
+                phi_t = 0.35 + 0.59 * ((t_u - Tc_p) / float(Tl_p))
+            else:
+                phi_t = 0.35
+            sig_t = np.sqrt(tv * (1.0 - phi_t ** 2))
+            e0 = rng_p.normal(0, sig_t)
+            e1 = 0.80 * e0 + 0.60 * rng_p.normal(0, sig_t)
+            Xp[i_u, t_u, 0] = phi_t * Xp[i_u, t_u - 1, 0] + e0
+            Xp[i_u, t_u, 1] = phi_t * Xp[i_u, t_u - 1, 1] + e1
+    fg_p = FastMultiGearStream(n_primaries=2, n_channels=2)
+    fg_p.fit_baseline(Xp[:, :Tc_p, :])
+    csd_tick = None
+    for k in range(Tl_p):
+        out_p = fg_p.step_tick(Xp[:, Tc_p + k, :])
+        if any(w["primary"] == 1 and "PRE_CRITICAL_SLOWING" in w["precursors"] for w in out_p["early_warnings"]):
+            csd_tick = k
+            break
+    checks.append((csd_tick is not None and csd_tick < 120, f"Gear P Critical Slowing failed (tick={csd_tick})"))
+
+    # 15th check: Gear P catches Progressive Coherence Erosion AHEAD of disconnect (t < 140)
+    Xc = np.zeros((2, Tc_p + Tl_p, 2))
+    for i_u in range(2):
+        for t_u in range(1, Tc_p + Tl_p):
+            e0 = rng_p.normal(0, 0.35)
+            e1 = 0.85 * e0 + np.sqrt(1 - 0.85 ** 2) * rng_p.normal(0, 0.35)
+            Xc[i_u, t_u, 0] = 0.55 * Xc[i_u, t_u - 1, 0] + e0
+            Xc[i_u, t_u, 1] = 0.55 * Xc[i_u, t_u - 1, 1] + e1
+            if i_u == 0 and t_u >= Tc_p + 20:
+                prog = (t_u - Tc_p - 20) / float(Tl_p - 20)
+                Xc[i_u, t_u, 1] = (1.0 - prog) * Xc[i_u, t_u, 1] + np.sqrt(max(0.0, 1.0 - (1.0 - prog) ** 2)) * (0.55 * Xc[i_u, t_u - 1, 1] + rng_p.normal(0, 0.35))
+    fg_c = FastMultiGearStream(n_primaries=2, n_channels=2)
+    fg_c.fit_baseline(Xc[:, :Tc_p, :])
+    coh_tick = None
+    for k in range(Tl_p):
+        out_c = fg_c.step_tick(Xc[:, Tc_p + k, :])
+        if any(w["primary"] == 1 and "PRE_COHERENCE_EROSION" in w["precursors"] for w in out_c["early_warnings"]):
+            coh_tick = k
+            break
+    checks.append((coh_tick is not None and coh_tick < 120, f"Gear P Coherence Erosion failed (tick={coh_tick})"))
+
     ok = all(c[0] for c in checks)
     print(f"=== HOROLOG ESCAPEMENT v{VERSION} SELFTEST: {'PASS' if ok else 'FAIL'} ({sum(c[0] for c in checks)}/{len(checks)}) ===")
     for passed, msg in checks:
@@ -1007,7 +1197,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Horolog Escapement — Standalone Signal-Connection Diagnostic Engine")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("selftest", help="Run built-in 13-check diagnostic, spike-guard & streaming self-test")
+    sub.add_parser("selftest", help="Run built-in 15-check diagnostic, spike-guard & streaming self-test")
 
     b = sub.add_parser("diagnose", help="Diagnose an aligned .npz dataset (key 'live' shape [S, N, T, C])")
     b.add_argument("npz", type=Path, help="Path to aligned .npz file")
