@@ -4,12 +4,16 @@
 
 A standalone, causal, O(1)-per-tick signal-connection diagnostic engine and ocean-physics gear suite built to catch silent sensor failures, coastal flooding, and tsunami waves *before* they cross critical thresholds.
 
+> **Current repository release: v9.1.0.** Modules in this repository have independent version numbers; use the [repository map](REPOSITORY_MAP.md) to find the current entry points and distinguish module versions from release tags.
+
 ## Core Modules
 
 - **`horolog_monolith.py` (`v7.3.0`)** — Fused single-pass `MonolithHorolog` engine (`SpatialHealthGuard` + `FractalEscapementArmy` + Horolog Officers/Generals + Grand Marshal). Scaled safely up to `40.96M` gears (`B=512,000` brains, `3.9 GB` RSS, `15.25M` gear-ticks/s) with workhorse `B=102,400` (`8.19M` gears, `19.25M` gear-ticks/s).
-- **`tsunami_gear.py` (`v7.6.0`)** — Hardened `TsunamiBandpassGear` (`med3` 3-sample median pre-filter + exact `rearm` NaN-recovery ring-buffer reset + 2-tick blanking + `~24h` calm-only swell-envelope adaptation).
-- **`compound_flood_gear.py` (`v1.1.0`)** — Physically bounded nonlinear estuary coupling gear (`T_z + Q_log + T_z·tanh(0.5·Q_log) + tanh(0.5·dQ_z)`), avoiding out-of-distribution polynomial blow-ups during hurricane floods.
+- **`tsunami_gear.py` (`v9.1.0`)** — Current coastal alert fusion module; see its source header and release notes for the current gate versions.
+- **`compound_flood_gear.py` (`v1.2.0`)** — Physically bounded nonlinear estuary coupling gear (`T_z + Q_log + T_z·tanh(0.5·Q_log) + tanh(0.5·dQ_z)`), avoiding out-of-distribution polynomial blow-ups during hurricane floods.
 - **`escapement_command.py`, `escapement_v6.py`, `escapement_one.py`, `horolog_escapement.py`** — Modular command pyramid and legacy single/army reference gears.
+
+See the [repository map](REPOSITORY_MAP.md) for the full module catalog, test entry point, and versioning notes.
 
 ## Verified Real-World Ocean Audits (Zero Retuning)
 
