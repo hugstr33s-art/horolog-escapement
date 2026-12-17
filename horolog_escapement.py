@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Horolog Escapement (v4.1.0) — Standalone Signal-Connection Diagnostic Engine
+Horolog Escapement (v5.1.0) — Standalone Signal-Connection Diagnostic Engine
 ============================================================================
 Freeware / Open-Source (MIT License) | Authors: Christopher Daniel Kelley & Soren
 Zero training. Zero GPU. Zero external dependencies beyond NumPy + Python stdlib.
@@ -36,13 +36,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-VERSION = "4.1.0"
+VERSION = "5.1.0"
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "escapement_config.json"
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -1061,6 +1062,654 @@ class FastMultiGearStream:
         }
 
 
+
+class EscapementSwarm:
+    """
+    Pure Mathematical Gearing — Vectorized SIMD Escapement Army (v4.3.0).
+    Supports two modes in pure NumPy (zero GPU, zero ML):
+      - orthogonal=True (default, v4.3.0): 5 mathematically distinct attack gears
+        per stream (csd_slow, coh_couple, var_energy, drift_trend, spec_jerk).
+        Eliminates clone redundancy (only 12 scalars/stream -> ~9.6 B/escapement
+        in float32!), enabling tens of millions of simultaneous escapements on CPU.
+      - orthogonal=False (v4.2.0 compatible): M horizon-scaled clones of the 4
+        core Gear-P invariants (with drift slack now properly honoring self._ks).
+    Includes chunked fit_baseline(), optional conditional adaptive diurnal baseline
+    (adapt_alpha > 0 only updates unflagged streams), and per-gear telemetry()
+    for long-run individual gear tuning.
+    """
+
+    ORTHO_NAMES = ("csd_slow", "coh_couple", "var_energy", "drift_trend", "spec_jerk")
+
+    def __init__(
+        self,
+        n_streams: int,
+        n_channels: int = 2,
+        army_specs: Optional[Sequence[Tuple[str, float, float, float, float]]] = None,
+        orthogonal: bool = True,
+        dtype: Any = np.float64,
+        adapt_alpha: float = 0.0,
+    ):
+        self.N = int(n_streams)
+        self.C = int(n_channels)
+        self.orthogonal = bool(orthogonal)
+        self.dtype = np.dtype(dtype)
+        self.adapt_alpha = float(adapt_alpha)
+        if self.orthogonal:
+            # Per-gear tunable specs: (name, u_cap, k, h_floor, h_mult)
+            self.specs = list(army_specs) if army_specs else [
+                ("csd_slow",    2.0, 0.35, 12.5, 1.45),
+                ("coh_couple",  2.0, 0.35, 12.5, 1.45),
+                ("var_energy",  2.0, 0.38, 13.0, 1.48),
+                ("drift_trend", 1.8, 0.42, 13.5, 1.50),
+                ("spec_jerk",   2.0, 0.38, 13.0, 1.48),
+            ]
+        else:
+            self.specs = list(army_specs) if army_specs else [
+                ("micro_fast", 2.4, 0.45, 11.5, 1.40),
+                ("mid_fast",   2.2, 0.38, 12.0, 1.42),
+                ("balanced",   2.0, 0.35, 12.5, 1.45),
+                ("deep_guard", 1.8, 0.30, 13.0, 1.48),
+                ("sentinel",   1.6, 0.25, 13.5, 1.50),
+            ]
+        self.M = len(self.specs)
+        self.names = [s[0] for s in self.specs]
+        self._ucaps = np.array([s[1] for s in self.specs], dtype=self.dtype)
+        self._ks = np.array([s[2] for s in self.specs], dtype=self.dtype)
+        self._hfl = np.array([s[3] for s in self.specs], dtype=self.dtype)
+        self._hm = np.array([s[4] for s in self.specs], dtype=self.dtype)
+        self.gear_hits = np.zeros(self.M, dtype=np.int64)
+        self.ticks_run = 0
+        self._calibrated = False
+
+    def _lr_std_vec(self, X: np.ndarray) -> np.ndarray:
+        dt = self.dtype
+        Xc = X - np.mean(X, axis=1, keepdims=True, dtype=dt)
+        sd = np.std(Xc, axis=1, dtype=dt)
+        r1 = np.mean(Xc[:, :-1] * Xc[:, 1:], axis=1, dtype=dt) / (sd * sd + dt.type(1e-12))
+        r1 = np.clip(r1, dt.type(0.0), dt.type(0.80))
+        return sd * np.sqrt((dt.type(1.0) + r1) / (dt.type(1.0) - r1)) + dt.type(1e-6)
+
+    def _alloc_state(self) -> None:
+        dt = self.dtype
+        if self.orthogonal:
+            self.mu = np.empty((self.N, self.C), dtype=dt)
+            self.sd = np.empty((self.N, self.C), dtype=dt)
+            self.csd_mu = np.empty(self.N, dtype=dt)
+            self.csd_lr = np.empty(self.N, dtype=dt)
+            self.coh_use = np.zeros(self.N, dtype=bool)
+            self.coh_sgn = np.ones(self.N, dtype=dt)
+            self.coh_mu = np.zeros(self.N, dtype=dt)
+            self.coh_lr = np.ones(self.N, dtype=dt)
+            self.var_mu = np.empty(self.N, dtype=dt)
+            self.var_lr = np.empty(self.N, dtype=dt)
+            self.z_lr = np.empty(self.N, dtype=dt)
+            self.jrk_mu = np.empty(self.N, dtype=dt)
+            self.jrk_lr = np.empty(self.N, dtype=dt)
+            self.th_csd = np.empty(self.N, dtype=dt)
+            self.th_coh = np.empty(self.N, dtype=dt)
+            self.th_var = np.empty(self.N, dtype=dt)
+            self.th_dr = np.empty(self.N, dtype=dt)
+            self.th_jrk = np.empty(self.N, dtype=dt)
+            self.g_csd = np.zeros(self.N, dtype=dt)
+            self.g_coh = np.zeros(self.N, dtype=dt)
+            self.g_var = np.zeros(self.N, dtype=dt)
+            self.g_dp = np.zeros(self.N, dtype=dt)
+            self.g_dm = np.zeros(self.N, dtype=dt)
+            self.g_jrk = np.zeros(self.N, dtype=dt)
+            self.z_prev = np.zeros(self.N, dtype=dt)
+            self.z_prev2 = np.zeros(self.N, dtype=dt)
+        else:
+            self.mu = np.empty((self.N, self.C), dtype=dt)
+            self.sd = np.empty((self.N, self.C), dtype=dt)
+            self.csd_mu = np.empty(self.N, dtype=dt)
+            self.csd_lr = np.empty(self.N, dtype=dt)
+            self.coh_use = np.zeros(self.N, dtype=bool)
+            self.coh_sgn = np.ones(self.N, dtype=dt)
+            self.coh_mu = np.zeros(self.N, dtype=dt)
+            self.coh_lr = np.ones(self.N, dtype=dt)
+            self.var_mu = np.empty(self.N, dtype=dt)
+            self.var_lr = np.empty(self.N, dtype=dt)
+            self.z_lr = np.empty(self.N, dtype=dt)
+            self.th_csd = np.empty((self.N, self.M), dtype=dt)
+            self.th_coh = np.empty((self.N, self.M), dtype=dt)
+            self.th_var = np.empty((self.N, self.M), dtype=dt)
+            self.th_dr = np.empty((self.N, self.M), dtype=dt)
+            self.g_csd = np.zeros((self.N, self.M), dtype=dt)
+            self.g_coh = np.zeros((self.N, self.M), dtype=dt)
+            self.g_var = np.zeros((self.N, self.M), dtype=dt)
+            self.g_dp = np.zeros((self.N, self.M), dtype=dt)
+            self.g_dm = np.zeros((self.N, self.M), dtype=dt)
+            self.z_prev = np.zeros(self.N, dtype=dt)
+
+    def _fit_chunk(self, arr: np.ndarray, sl: slice) -> None:
+        dt = self.dtype
+        half = dt.type(0.5)
+        zero = dt.type(0.0)
+        eps = dt.type(1e-8)
+        n_c = arr.shape[0]
+        T = arr.shape[1]
+
+        mu = np.mean(arr, axis=1, dtype=dt)
+        sd = np.std(arr, axis=1, dtype=dt) + eps
+        self.mu[sl] = mu
+        self.sd[sl] = sd
+        Zc = (arr - mu[:, None, :]) / sd[:, None, :]
+        z0 = Zc[:, :, 0]
+
+        csd_c = ((z0[:, 1:] - z0[:, :-1]) ** 2) / (z0[:, 1:] ** 2 + z0[:, :-1] ** 2 + half)
+        csd_mu = np.mean(csd_c, axis=1, dtype=dt)
+        csd_lr = self._lr_std_vec(csd_c)
+        self.csd_mu[sl] = csd_mu
+        self.csd_lr[sl] = csd_lr
+
+        if self.C >= 2:
+            r0 = np.mean(Zc[:, :, 0] * Zc[:, :, 1], axis=1, dtype=dt)
+            cuse = np.abs(r0) >= dt.type(0.45)
+            csgn = np.where(r0 >= zero, dt.type(1.0), dt.type(-1.0)).astype(dt)
+            coh_c = ((Zc[:, :, 0] - csgn[:, None] * Zc[:, :, 1]) ** 2) / (
+                Zc[:, :, 0] ** 2 + Zc[:, :, 1] ** 2 + half
+            )
+            coh_mu = np.mean(coh_c, axis=1, dtype=dt)
+            coh_lr = self._lr_std_vec(coh_c)
+            self.coh_use[sl] = cuse
+            self.coh_sgn[sl] = csgn
+            self.coh_mu[sl] = coh_mu
+            self.coh_lr[sl] = coh_lr
+        else:
+            coh_c = None
+            coh_mu = None
+            coh_lr = None
+
+        var_c = np.log1p(z0 ** 2)
+        var_mu = np.mean(var_c, axis=1, dtype=dt)
+        var_lr = self._lr_std_vec(var_c)
+        z_lr = self._lr_std_vec(np.clip(z0, dt.type(-3.5), dt.type(3.5)))
+        self.var_mu[sl] = var_mu
+        self.var_lr[sl] = var_lr
+        self.z_lr[sl] = z_lr
+
+        if self.orthogonal:
+            d2 = z0[:, 2:] - dt.type(2.0) * z0[:, 1:-1] + z0[:, :-2]
+            jrk_c = (d2 * d2) / (z0[:, 2:] ** 2 + z0[:, 1:-1] ** 2 + z0[:, :-2] ** 2 + half)
+            jrk_mu = np.mean(jrk_c, axis=1, dtype=dt)
+            jrk_lr = self._lr_std_vec(jrk_c)
+            self.jrk_mu[sl] = jrk_mu
+            self.jrk_lr[sl] = jrk_lr
+
+            g_csd = np.zeros(n_c, dtype=dt); mx_csd = np.zeros(n_c, dtype=dt)
+            g_coh = np.zeros(n_c, dtype=dt); mx_coh = np.zeros(n_c, dtype=dt)
+            g_var = np.zeros(n_c, dtype=dt); mx_var = np.zeros(n_c, dtype=dt)
+            g_dp = np.zeros(n_c, dtype=dt); g_dm = np.zeros(n_c, dtype=dt); mx_dr = np.zeros(n_c, dtype=dt)
+            g_jrk = np.zeros(n_c, dtype=dt); mx_jrk = np.zeros(n_c, dtype=dt)
+
+            uc, ks = self._ucaps, self._ks
+            for t in range(1, T):
+                u = np.clip((csd_mu - csd_c[:, t - 1]) / csd_lr, -uc[0], uc[0])
+                g_csd = np.maximum(zero, g_csd + u - ks[0]); mx_csd = np.maximum(mx_csd, g_csd)
+                if self.C >= 2 and coh_c is not None:
+                    u = np.clip((coh_c[:, t] - coh_mu) / coh_lr, -uc[1], uc[1])
+                    g_coh = np.maximum(zero, g_coh + u - ks[1]); mx_coh = np.maximum(mx_coh, g_coh)
+                u = np.clip((var_c[:, t] - var_mu) / var_lr, -uc[2], uc[2])
+                g_var = np.maximum(zero, g_var + u - ks[2]); mx_var = np.maximum(mx_var, g_var)
+                u = np.clip(z0[:, t] / z_lr, -uc[3], uc[3])
+                g_dp = np.maximum(zero, g_dp + u - ks[3]); g_dm = np.maximum(zero, g_dm - u - ks[3])
+                mx_dr = np.maximum(mx_dr, np.maximum(g_dp, g_dm))
+                if t >= 2:
+                    u = np.clip((jrk_c[:, t - 2] - jrk_mu) / jrk_lr, -uc[4], uc[4])
+                    g_jrk = np.maximum(zero, g_jrk + u - ks[4]); mx_jrk = np.maximum(mx_jrk, g_jrk)
+
+            self.th_csd[sl] = np.maximum(self._hfl[0], self._hm[0] * mx_csd)
+            self.th_coh[sl] = np.maximum(self._hfl[1], self._hm[1] * mx_coh)
+            self.th_var[sl] = np.maximum(self._hfl[2], self._hm[2] * mx_var)
+            self.th_dr[sl] = np.maximum(self._hfl[3], self._hm[3] * mx_dr)
+            self.th_jrk[sl] = np.maximum(self._hfl[4], self._hm[4] * mx_jrk)
+            self.z_prev[sl] = z0[:, -1]
+            self.z_prev2[sl] = z0[:, -2]
+        else:
+            uc_m = self._ucaps[None, :]
+            ks_m = self._ks[None, :]
+            hfl_m = self._hfl[None, :]
+            hm_m = self._hm[None, :]
+            g_csd = np.zeros((n_c, self.M), dtype=dt); mx_csd = np.zeros((n_c, self.M), dtype=dt)
+            g_coh = np.zeros((n_c, self.M), dtype=dt); mx_coh = np.zeros((n_c, self.M), dtype=dt)
+            g_var = np.zeros((n_c, self.M), dtype=dt); mx_var = np.zeros((n_c, self.M), dtype=dt)
+            g_dp = np.zeros((n_c, self.M), dtype=dt); g_dm = np.zeros((n_c, self.M), dtype=dt); mx_dr = np.zeros((n_c, self.M), dtype=dt)
+
+            for t in range(1, T):
+                u = np.clip(((csd_mu - csd_c[:, t - 1]) / csd_lr)[:, None], -uc_m, uc_m)
+                g_csd = np.maximum(zero, g_csd + u - ks_m); mx_csd = np.maximum(mx_csd, g_csd)
+                if self.C >= 2 and coh_c is not None:
+                    u = np.clip(((coh_c[:, t] - coh_mu) / coh_lr)[:, None], -uc_m, uc_m)
+                    g_coh = np.maximum(zero, g_coh + u - ks_m); mx_coh = np.maximum(mx_coh, g_coh)
+                u = np.clip(((var_c[:, t] - var_mu) / var_lr)[:, None], -uc_m, uc_m)
+                g_var = np.maximum(zero, g_var + u - ks_m); mx_var = np.maximum(mx_var, g_var)
+                u = np.clip((z0[:, t] / z_lr)[:, None], -uc_m, uc_m)
+                g_dp = np.maximum(zero, g_dp + u - ks_m); g_dm = np.maximum(zero, g_dm - u - ks_m)
+                mx_dr = np.maximum(mx_dr, np.maximum(g_dp, g_dm))
+
+            self.th_csd[sl] = np.maximum(hfl_m, hm_m * mx_csd)
+            self.th_coh[sl] = np.maximum(hfl_m, hm_m * mx_coh)
+            self.th_var[sl] = np.maximum(hfl_m, hm_m * mx_var)
+            self.th_dr[sl] = np.maximum(hfl_m, hm_m * mx_dr)
+            self.z_prev[sl] = z0[:, -1]
+
+    def fit_baseline(self, calm: np.ndarray, chunk_size: int = 250_000) -> None:
+        arr = np.asarray(calm, dtype=self.dtype)
+        if arr.ndim == 2:
+            arr = arr[:, :, None]
+        if arr.shape[0] != self.N or arr.shape[2] != self.C or arr.shape[1] < 16:
+            raise ValueError(f"Expected calm ({self.N}, T>=16, {self.C}), got {arr.shape}")
+        self._alloc_state()
+        cs = max(1, int(chunk_size))
+        for start in range(0, self.N, cs):
+            end = min(self.N, start + cs)
+            self._fit_chunk(arr[start:end], slice(start, end))
+        self.gear_hits[:] = 0
+        self.ticks_run = 0
+        self._calibrated = True
+
+    def step_tick(self, sample: np.ndarray, quorum: Optional[int] = None) -> Dict[str, Any]:
+        """Step all N x M escapements forward by 1 tick in pure vectorized NumPy."""
+        if not self._calibrated:
+            raise RuntimeError("Call fit_baseline() before step_tick().")
+        dt = self.dtype
+        zero = dt.type(0.0)
+        half = dt.type(0.5)
+        x = np.asarray(sample, dtype=dt)
+        if x.ndim == 1:
+            x = x[:, None]
+        if quorum is not None:
+            q = int(quorum)
+        else:
+            q = 2 if self.orthogonal else (self.M // 2 + 1)
+
+        zt = (x - self.mu) / self.sd
+        z0 = zt[:, 0]
+
+        if self.orthogonal:
+            uc, ks = self._ucaps, self._ks
+            hit = np.zeros((self.N, 5), dtype=bool)
+
+            csd_now = ((z0 - self.z_prev) ** 2) / (z0 * z0 + self.z_prev * self.z_prev + half)
+            u_csd = np.clip((self.csd_mu - csd_now) / self.csd_lr, -uc[0], uc[0])
+            self.g_csd = np.maximum(zero, self.g_csd + u_csd - ks[0])
+            hit[:, 0] = self.g_csd > self.th_csd
+
+            if self.C >= 2:
+                z1 = zt[:, 1]
+                coh_now = ((z0 - self.coh_sgn * z1) ** 2) / (z0 * z0 + z1 * z1 + half)
+                u_coh = np.clip((coh_now - self.coh_mu) / self.coh_lr, -uc[1], uc[1])
+                self.g_coh = np.maximum(zero, self.g_coh + u_coh - ks[1])
+                hit[:, 1] = (self.g_coh > self.th_coh) & self.coh_use
+
+            var_now = np.log1p(z0 * z0)
+            u_var = np.clip((var_now - self.var_mu) / self.var_lr, -uc[2], uc[2])
+            self.g_var = np.maximum(zero, self.g_var + u_var - ks[2])
+            hit[:, 2] = self.g_var > self.th_var
+
+            u_z = np.clip(z0 / self.z_lr, -uc[3], uc[3])
+            self.g_dp = np.maximum(zero, self.g_dp + u_z - ks[3])
+            self.g_dm = np.maximum(zero, self.g_dm - u_z - ks[3])
+            hit[:, 3] = np.maximum(self.g_dp, self.g_dm) > self.th_dr
+
+            d2 = z0 - dt.type(2.0) * self.z_prev + self.z_prev2
+            jrk_now = (d2 * d2) / (z0 * z0 + self.z_prev * self.z_prev + self.z_prev2 * self.z_prev2 + half)
+            u_jrk = np.clip((jrk_now - self.jrk_mu) / self.jrk_lr, -uc[4], uc[4])
+            self.g_jrk = np.maximum(zero, self.g_jrk + u_jrk - ks[4])
+            hit[:, 4] = self.g_jrk > self.th_jrk
+
+            self.z_prev2 = self.z_prev
+            self.z_prev = z0
+        else:
+            uc_m = self._ucaps[None, :]
+            ks_m = self._ks[None, :]
+            csd_now = ((z0 - self.z_prev) ** 2) / (z0 * z0 + self.z_prev * self.z_prev + half)
+            u_csd = np.clip(((self.csd_mu - csd_now) / self.csd_lr)[:, None], -uc_m, uc_m)
+            self.g_csd = np.maximum(zero, self.g_csd + u_csd - ks_m)
+            hit = self.g_csd > self.th_csd
+
+            if self.C >= 2:
+                z1 = zt[:, 1]
+                coh_now = ((z0 - self.coh_sgn * z1) ** 2) / (z0 * z0 + z1 * z1 + half)
+                u_coh = np.clip(((coh_now - self.coh_mu) / self.coh_lr)[:, None], -uc_m, uc_m)
+                self.g_coh = np.maximum(zero, self.g_coh + u_coh - ks_m)
+                hit |= (self.g_coh > self.th_coh) & self.coh_use[:, None]
+
+            var_now = np.log1p(z0 * z0)
+            u_var = np.clip(((var_now - self.var_mu) / self.var_lr)[:, None], -uc_m, uc_m)
+            self.g_var = np.maximum(zero, self.g_var + u_var - ks_m)
+            hit |= self.g_var > self.th_var
+
+            u_z = np.clip((z0 / self.z_lr)[:, None], -uc_m, uc_m)
+            self.g_dp = np.maximum(zero, self.g_dp + u_z - ks_m)
+            self.g_dm = np.maximum(zero, self.g_dm - u_z - ks_m)
+            hit |= np.maximum(self.g_dp, self.g_dm) > self.th_dr
+            self.z_prev = z0
+
+        votes = np.sum(hit, axis=1)
+        flagged_mask = votes >= q
+        flagged = np.nonzero(flagged_mask)[0]
+
+        # Conditional slow adaptive baseline: only unflagged streams adapt mu
+        if self.adapt_alpha > 0.0:
+            a = dt.type(self.adapt_alpha)
+            keep = ~flagged_mask
+            if np.any(keep):
+                self.mu[keep] = (dt.type(1.0) - a) * self.mu[keep] + a * x[keep]
+
+        self.gear_hits += np.sum(hit, axis=0, dtype=np.int64)
+        self.ticks_run += 1
+        return {
+            "total_escapements": self.N * self.M,
+            "flagged_count": int(flagged.size),
+            "flagged_indices": flagged,
+            "votes": votes,
+            "hit_matrix": hit,
+        }
+
+    def telemetry(self) -> Dict[str, Any]:
+        """Return per-gear cumulative hit rates for tuning individual escapements."""
+        denom = float(max(1, self.N * self.ticks_run))
+        return {
+            "ticks_run": self.ticks_run,
+            "total_escapements": self.N * self.M,
+            "orthogonal": self.orthogonal,
+            "dtype": str(self.dtype),
+            "per_gear_hits": {self.names[i]: int(self.gear_hits[i]) for i in range(self.M)},
+            "per_gear_rate": {self.names[i]: float(self.gear_hits[i]) / denom for i in range(self.M)},
+        }
+
+
+class HorologCouncil:
+    """
+    Pure Mathematical Gearing — Hierarchical Command Architecture (v5.0.0).
+    Combines massive-scale frontline EscapementSwarm soldiers (5 orthogonal
+    Gear-P laws in float32 SIMD) with a Divisional Council of 5 full-power
+    FastMultiGearStream Horolog Generals sitting ABOVE them.
+
+    Key v5.0.0 Architectural Principles (discovered via live war games):
+      1. Stationary raw-innovation packets (NO double-integration of g_* CUSUMs)
+         prevent random-walk drift inside the Generals' own Gear-P stacks.
+      2. Robust squad aggregation (median + clipped q90) keeps 1.5% heavy-tail
+         spikes from shifting squad baselines via 1/sqrt(N) mean collapse.
+      3. Open-loop command reporting (NO hair-trigger feedback into raw soldier
+         thresholds) eliminates fleet-wide DEFCON panic runaway.
+      4. Sniper-locked containment via clean Divisions (csd_slow, drift_trend,
+         spec_jerk) alongside full 5-Division cascade early warning.
+    """
+
+    LAW_NAMES = ("csd_slow", "coh_couple", "var_energy", "drift_trend", "spec_jerk")
+    CLEAN_DIVS = (0, 3, 4)  # csd_slow, drift_trend, spec_jerk
+
+    def __init__(
+        self,
+        n_streams: int,
+        n_channels: int = 2,
+        n_squads: int = 10,
+        dtype: Any = np.float32,
+        adapt_alpha: float = 0.0,
+        z_clip: float = 3.0,
+        pre_u_cap: float = 2.0,
+        use_median: bool = True,
+    ):
+        self.N = int(n_streams)
+        self.C = int(n_channels)
+        self.K = max(1, min(int(n_squads), self.N))
+        if self.N % self.K != 0:
+            raise ValueError(f"n_streams ({self.N}) must be divisible by n_squads ({self.K})")
+        self.squad_size = self.N // self.K
+        self.z_clip = float(z_clip)
+        self.use_median = bool(use_median)
+        self.pre_u_cap = float(pre_u_cap)
+        self.soldiers = EscapementSwarm(
+            n_streams=self.N,
+            n_channels=self.C,
+            orthogonal=True,
+            dtype=dtype,
+            adapt_alpha=adapt_alpha,
+        )
+        self.generals: List[FastMultiGearStream] = []
+        self._calibrated = False
+
+    def _raw_packets(self, x: np.ndarray) -> List[np.ndarray]:
+        s = self.soldiers
+        dt = s.dtype
+        xd = np.asarray(x, dtype=dt)
+        if xd.ndim == 1:
+            xd = xd[:, None]
+        zt = (xd - s.mu) / s.sd
+        zc = dt.type(self.z_clip)
+        half = dt.type(0.5)
+
+        z0 = np.clip(zt[:, 0], -zc, zc)
+        d_csd = ((z0 - s.z_prev) ** 2) / (z0 * z0 + s.z_prev * s.z_prev + half)
+        if self.C >= 2:
+            z1 = np.clip(zt[:, 1], -zc, zc)
+            d_coh = ((z0 - s.coh_sgn * z1) ** 2) / (z0 * z0 + z1 * z1 + half)
+        else:
+            d_coh = np.zeros(self.N, dtype=dt)
+        d_var = np.log1p(z0 * z0)
+        d_dr = z0
+        d2 = z0 - dt.type(2.0) * s.z_prev + s.z_prev2
+        d_jrk = (d2 * d2) / (z0 * z0 + s.z_prev * s.z_prev + s.z_prev2 * s.z_prev2 + half)
+
+        pkts: List[np.ndarray] = []
+        for arr in (d_csd, d_coh, d_var, d_dr, d_jrk):
+            m = arr.reshape(self.K, self.squad_size)
+            if self.use_median:
+                c0 = np.median(m, axis=1)
+                c1 = np.quantile(m, 0.85, axis=1)
+            else:
+                c0 = np.mean(m, axis=1)
+                c1 = np.quantile(m, 0.90, axis=1)
+            pkts.append(np.stack([c0, c1], axis=1).astype(np.float64))
+        return pkts
+
+    def fit_baseline(self, calm_soldiers: np.ndarray, calm_council_ticks: np.ndarray, chunk_size: int = 250_000) -> None:
+        """
+        Fit Tier-1 EscapementSwarm soldiers on calm_soldiers (N, T_s, C), then
+        calibrate the 5 Divisional Horolog Generals on calm_council_ticks (T_c, N, C).
+        """
+        self.soldiers.fit_baseline(calm_soldiers, chunk_size=chunk_size)
+        hist: List[List[np.ndarray]] = [[] for _ in range(5)]
+        for t in range(calm_council_ticks.shape[0]):
+            pkts = self._raw_packets(calm_council_ticks[t])
+            self.soldiers.step_tick(calm_council_ticks[t], quorum=2)
+            for i in range(5):
+                hist[i].append(pkts[i])
+
+        self.generals = []
+        for i in range(5):
+            g = FastMultiGearStream(n_primaries=self.K, n_channels=2, pre_u_cap=self.pre_u_cap)
+            cal_arr = np.transpose(np.stack(hist[i], axis=0), (1, 0, 2))
+            g.fit_baseline(cal_arr)
+            self.generals.append(g)
+        self._calibrated = True
+
+    def step_tick(self, sample: np.ndarray, soldier_quorum: int = 2) -> Dict[str, Any]:
+        if not self._calibrated:
+            raise RuntimeError("Call fit_baseline() before step_tick().")
+        pkts = self._raw_packets(sample)
+        s_out = self.soldiers.step_tick(sample, quorum=soldier_quorum)
+
+        div_squads: Dict[str, List[int]] = {}
+        div_hard: Dict[str, List[int]] = {}
+        active_divs = 0
+        clean_divs = 0
+        squad_votes = np.zeros(self.K, dtype=np.int32)
+        for i, name in enumerate(self.LAW_NAMES):
+            res = self.generals[i].step_tick(pkts[i])
+            hard = sorted(set(a["primary"] - 1 for a in res.get("alerts", [])))
+            early = sorted(set(w["primary"] - 1 for w in res.get("early_warnings", [])))
+            hit_sq = sorted(set(hard) | set(early))
+            div_squads[name] = hit_sq
+            div_hard[name] = hard
+            if hit_sq:
+                active_divs += 1
+                if i in self.CLEAN_DIVS:
+                    clean_divs += 1
+                for sq in hit_sq:
+                    squad_votes[sq] += 1
+
+        if active_divs >= 3 and int(np.sum(squad_votes >= 2)) >= max(2, self.K // 2):
+            state = "FLEET_CASCADE"
+        elif clean_divs >= 2 and int(np.sum(squad_votes >= 2)) >= 1:
+            state = "LOCAL_FAULT"
+        elif active_divs >= 2:
+            state = "WATCH"
+        else:
+            state = "CALM"
+
+        return {
+            "command_state": state,
+            "soldier_flagged": s_out["flagged_count"],
+            "soldier_total": self.N,
+            "active_divisions": active_divs,
+            "clean_divisions": clean_divs,
+            "squad_votes": squad_votes,
+            "flagged_squads": [int(i) for i in np.nonzero(squad_votes >= 2)[0]],
+            "division_squads": div_squads,
+            "division_hard": div_hard,
+        }
+
+
+class UnifiedEscapement:
+    """
+    One Unified Escapement Tool (v5.1.0) — Automatically turns any fleet size N
+    (from a single device to millions of streams) into the right pure-math army:
+      - N <= 10:  Direct FastMultiGearStream (zero squad overhead)
+      - N > 10:   Self-sized HorologCouncil (5 orthogonal float32 Gear-P soldier
+                  laws + 5 Divisional FastMultiGearStream Horolog Generals over
+                  stationary median+q85 raw-innovation packets).
+    Handles arbitrary/prime N seamlessly via transparent tail padding so callers
+    never need to manage squad divisibility, dtype, or packet wiring manually.
+    """
+
+    def __init__(
+        self,
+        n_streams: int,
+        n_channels: int = 2,
+        n_squads: Optional[int] = None,
+        dtype: Any = np.float32,
+        adapt_alpha: float = 0.0,
+        pre_u_cap: float = 2.0,
+    ):
+        self.N_raw = int(n_streams)
+        self.C = int(n_channels)
+        self.dtype = np.dtype(dtype)
+        self.adapt_alpha = float(adapt_alpha)
+        self.pre_u_cap = float(pre_u_cap)
+        if self.N_raw <= 10:
+            self.mode = "direct"
+            self.K = 1
+            self.N_pad = self.N_raw
+            self.engine: Any = FastMultiGearStream(
+                n_primaries=self.N_raw, n_channels=self.C, pre_u_cap=self.pre_u_cap
+            )
+        else:
+            self.mode = "council"
+            if n_squads is None:
+                auto_k = int(round(np.sqrt(self.N_raw)))
+                self.K = max(2, min(64, auto_k))
+            else:
+                self.K = max(2, min(int(n_squads), self.N_raw))
+            self.N_pad = int(np.ceil(self.N_raw / self.K) * self.K)
+            self.engine = HorologCouncil(
+                n_streams=self.N_pad,
+                n_channels=self.C,
+                n_squads=self.K,
+                dtype=self.dtype,
+                adapt_alpha=self.adapt_alpha,
+                pre_u_cap=self.pre_u_cap,
+            )
+        self._calibrated = False
+
+    def _pad_3d(self, arr: np.ndarray) -> np.ndarray:
+        x = np.asarray(arr, dtype=self.dtype if self.mode == "council" else np.float64)
+        if x.ndim == 2:
+            x = x[:, :, None]
+        if x.shape[0] == self.N_pad:
+            return x
+        pad_n = self.N_pad - x.shape[0]
+        # Repeat last stream cleanly so padded slots match real baseline statistics
+        tail = np.repeat(x[-1:, :, :], pad_n, axis=0)
+        return np.concatenate([x, tail], axis=0)
+
+    def _pad_2d(self, x: np.ndarray) -> np.ndarray:
+        arr = np.asarray(x, dtype=self.dtype if self.mode == "council" else np.float64)
+        if arr.ndim == 1:
+            arr = arr[:, None]
+        if arr.shape[0] == self.N_pad:
+            return arr
+        pad_n = self.N_pad - arr.shape[0]
+        tail = np.repeat(arr[-1:, :], pad_n, axis=0)
+        return np.concatenate([arr, tail], axis=0)
+
+    def fit(self, calm: np.ndarray, council_cal_ticks: Optional[int] = None) -> "UnifiedEscapement":
+        """Fit the entire unified tool from one calm array (N, T, C)."""
+        arr = np.asarray(calm)
+        if arr.ndim == 2:
+            arr = arr[:, :, None]
+        if arr.shape[0] != self.N_raw or arr.shape[2] != self.C:
+            raise ValueError(f"Expected calm ({self.N_raw}, T, {self.C}), got {arr.shape}")
+        if self.mode == "direct":
+            self.engine.fit_baseline(arr.astype(np.float64))
+        else:
+            T = arr.shape[1]
+            # Split calm window cleanly into soldier fit + council calibration when T >= 96;
+            # otherwise mirror the tail ticks so short calm windows work seamlessly.
+            if council_cal_ticks is None:
+                t_cal = min(64, max(32, T // 2)) if T >= 96 else min(48, T)
+            else:
+                t_cal = max(16, min(int(council_cal_ticks), T))
+            if T >= 96:
+                c_sold = self._pad_3d(arr[:, : T - t_cal, :])
+                c_coun = np.transpose(self._pad_3d(arr[:, T - t_cal :, :]), (1, 0, 2))
+            else:
+                c_sold = self._pad_3d(arr)
+                c_coun = np.transpose(self._pad_3d(arr[:, -t_cal:, :]), (1, 0, 2))
+            self.engine.fit_baseline(c_sold, c_coun)
+        self._calibrated = True
+        return self
+
+    @classmethod
+    def from_calm(cls, calm: np.ndarray, **kwargs: Any) -> "UnifiedEscapement":
+        arr = np.asarray(calm)
+        if arr.ndim == 2:
+            arr = arr[:, :, None]
+        return cls(n_streams=arr.shape[0], n_channels=arr.shape[2], **kwargs).fit(arr)
+
+    def tick(self, sample: np.ndarray) -> Dict[str, Any]:
+        """Step the entire unified army forward by 1 tick."""
+        if not self._calibrated:
+            raise RuntimeError("Call fit() or from_calm() before tick().")
+        if self.mode == "direct":
+            x = np.asarray(sample, dtype=np.float64)
+            if x.ndim == 1:
+                x = x[:, None]
+            res = self.engine.step_tick(x)
+            n_hard = len(set(a["primary"] for a in res.get("alerts", [])))
+            n_warn = len(set(w["primary"] for w in res.get("early_warnings", [])))
+            state = "FLEET_CASCADE" if n_hard >= max(2, self.N_raw // 2) else (
+                "LOCAL_FAULT" if n_hard >= 1 else ("WATCH" if n_warn >= 1 else "CALM")
+            )
+            return {
+                "mode": "direct",
+                "command_state": state,
+                "n_streams": self.N_raw,
+                "n_squads": 1,
+                "soldier_flagged": n_hard,
+                "early_warnings": n_warn,
+                "flagged_squads": [0] if (n_hard + n_warn) > 0 else [],
+            }
+        out = self.engine.step_tick(self._pad_2d(sample))
+        out["mode"] = "council"
+        out["n_streams"] = self.N_raw
+        out["n_squads"] = self.K
+        out["total_escapements"] = self.N_pad * 5 + 5
+        return out
+
+
 def run_selftest() -> bool:
     """Self-contained 11-check gauntlet verifying all fault classes, noisy locks, spike guard, and streaming."""
     rng = np.random.default_rng(42)
@@ -1184,6 +1833,67 @@ def run_selftest() -> bool:
             break
     checks.append((coh_tick is not None and coh_tick <= 125, f"Gear P Coherence Erosion failed (tick={coh_tick})"))
 
+    # 16th check: EscapementSwarm runs 1,000 streams x 5 gears (5,000 Escapements) cleanly
+    sw = EscapementSwarm(n_streams=1000, n_channels=2)
+    sw.fit_baseline(rng_p.normal(0, 1, (1000, 64, 2)))
+    sw_out = sw.step_tick(rng_p.normal(0, 1, (1000, 2)))
+    checks.append((sw_out["total_escapements"] == 5000 and sw_out["hit_matrix"].shape == (1000, 5), "EscapementSwarm 5,000-unit check failed"))
+
+    # 17th check: EscapementSwarm v4.3.0 orthogonal float32 + conditional adapt_alpha + telemetry
+    sw_o = EscapementSwarm(n_streams=500, n_channels=2, orthogonal=True, dtype=np.float32, adapt_alpha=0.005)
+    sw_o.fit_baseline(rng_p.normal(0, 1, (500, 64, 2)), chunk_size=200)
+    sw_o_out = sw_o.step_tick(rng_p.normal(0, 1, (500, 2)))
+    tel = sw_o.telemetry()
+    checks.append((
+        sw_o_out["total_escapements"] == 2500
+        and sw_o.g_csd.dtype == np.float32
+        and tel["ticks_run"] == 1
+        and "spec_jerk" in tel["per_gear_rate"],
+        "EscapementSwarm v4.3.0 orthogonal/float32/telemetry check failed",
+    ))
+
+    # 18th check: HorologCouncil v5.0.0 (5 Divisional Horolog Generals over raw-innovation packets)
+    N_hc, K_hc = 200, 4
+    c_hc = rng_p.normal(0, 1, (N_hc, 32, 2)).astype(np.float32)
+    c_hc[:, :, 1] = 0.8 * c_hc[:, :, 0] + 0.6 * c_hc[:, :, 1]
+    t_hc = rng_p.normal(0, 1, (64, N_hc, 2)).astype(np.float32)
+    t_hc[:, :, 1] = 0.8 * t_hc[:, :, 0] + 0.6 * t_hc[:, :, 1]
+    hc = HorologCouncil(n_streams=N_hc, n_channels=2, n_squads=K_hc, dtype=np.float32)
+    hc.fit_baseline(c_hc, t_hc)
+    # Feed calm -> verify valid state & structure
+    x_calm = rng_p.normal(0, 1, (N_hc, 2)).astype(np.float32)
+    x_calm[:, 1] = 0.8 * x_calm[:, 0] + 0.6 * x_calm[:, 1]
+    hc_out = hc.step_tick(x_calm)
+    # Feed strong fleet cascade -> verify HorologCouncil escalates to WATCH/LOCAL_FAULT/FLEET_CASCADE
+    hc_hit = False
+    for step_k in range(15):
+        x_bad = rng_p.normal(0, 1, (N_hc, 2)).astype(np.float32) * np.float32(1.0 + 0.15 * (step_k + 1))
+        x_bad[:, 0] += np.float32(0.4 * (step_k + 1))
+        r_bad = hc.step_tick(x_bad)
+        if r_bad["command_state"] in ("FLEET_CASCADE", "LOCAL_FAULT", "WATCH"):
+            hc_hit = True
+            break
+    checks.append((
+        "command_state" in hc_out and len(hc_out["division_squads"]) == 5 and hc_hit,
+        f"HorologCouncil v5.0.0 check failed (state={hc_out.get('command_state')}, hit={hc_hit})",
+    ))
+
+    # 19th check: UnifiedEscapement self-sizes cleanly for N=1, prime N=17, and N=250
+    u1 = UnifiedEscapement.from_calm(rng_p.normal(0, 1, (1, 64, 2)))
+    u1_out = u1.tick(rng_p.normal(0, 1, (1, 2)))
+    u17 = UnifiedEscapement.from_calm(rng_p.normal(0, 1, (17, 96, 2)))
+    u17_out = u17.tick(rng_p.normal(0, 1, (17, 2)))
+    u250 = UnifiedEscapement.from_calm(rng_p.normal(0, 1, (250, 96, 2)))
+    u250_out = u250.tick(rng_p.normal(0, 1, (250, 2)))
+    checks.append((
+        u1_out["mode"] == "direct"
+        and u17_out["mode"] == "council"
+        and u250_out["mode"] == "council"
+        and u17_out["n_streams"] == 17
+        and u250_out["n_streams"] == 250,
+        f"UnifiedEscapement v5.1.0 check failed ({u1_out['mode']}, {u17_out['mode']}, {u250_out['mode']})",
+    ))
+
     ok = all(c[0] for c in checks)
     print(f"=== HOROLOG ESCAPEMENT v{VERSION} SELFTEST: {'PASS' if ok else 'FAIL'} ({sum(c[0] for c in checks)}/{len(checks)}) ===")
     for passed, msg in checks:
@@ -1207,7 +1917,11 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Horolog Escapement — Standalone Signal-Connection Diagnostic Engine")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("selftest", help="Run built-in 15-check diagnostic, spike-guard & streaming self-test")
+    sub.add_parser("selftest", help="Run built-in 19-check diagnostic, spike-guard, swarm & council self-test")
+    am = sub.add_parser("army", help="Run the unified Horolog Escapement army (UnifiedEscapement)")
+    am.add_argument("--demo", action="store_true", help="Run built-in 3-phase showcase (default if no --npz)")
+    am.add_argument("--streams", type=int, default=1000, help="Fleet size for --demo (default: 1000)")
+    am.add_argument("--npz", type=Path, default=None, help="Optional aligned .npz file (home + live)")
 
     b = sub.add_parser("diagnose", help="Diagnose an aligned .npz dataset (key 'live' shape [S, N, T, C])")
     b.add_argument("npz", type=Path, help="Path to aligned .npz file")
@@ -1219,6 +1933,58 @@ def main() -> None:
     a = p.parse_args()
     if a.cmd == "selftest":
         sys.exit(0 if run_selftest() else 1)
+
+    if a.cmd == "army":
+        if a.npz is not None:
+            with np.load(a.npz, allow_pickle=False) as zf:
+                home = zf["home"][0]
+                live = zf["live"][-1]
+            tool = UnifiedEscapement.from_calm(home)
+            states: Dict[str, int] = {}
+            t0 = time.perf_counter()
+            for t_i in range(live.shape[1]):
+                r = tool.tick(live[:, t_i, :])
+                st = r["command_state"]
+                states[st] = states.get(st, 0) + 1
+            el_ms = (time.perf_counter() - t0) * 1000.0
+            print(f"=== UNIFIED ESCAPEMENT v{VERSION} [{tool.mode.upper()}] | N={tool.N_raw} squads={tool.K} | {live.shape[1]} ticks in {el_ms:.1f} ms ===")
+            print(f"  Command state distribution: {states}")
+            sys.exit(0)
+        N_d = max(1, int(a.streams))
+        rng_d = np.random.default_rng(312)
+        calm_d = rng_d.standard_normal((N_d, 160, 2), dtype=np.float32)
+        calm_d[:, :, 1] = 0.8 * calm_d[:, :, 0] + 0.6 * calm_d[:, :, 1]
+        t0 = time.perf_counter()
+        tool = UnifiedEscapement.from_calm(calm_d)
+        fit_ms = (time.perf_counter() - t0) * 1000.0
+        print(f"=== UNIFIED ESCAPEMENT v{VERSION} DEMO [{tool.mode.upper()}] | N={N_d:,} squads={tool.K} | fit={fit_ms:.1f} ms ===")
+        t1 = time.perf_counter()
+        n_ticks = 60
+        for t_i in range(n_ticks):
+            x_d = rng_d.standard_normal((N_d, 2), dtype=np.float32)
+            x_d[:, 1] = 0.8 * x_d[:, 0] + 0.6 * x_d[:, 1]
+            if t_i < 20:
+                spk = rng_d.random(N_d) < 0.015
+                ns = int(spk.sum())
+                if ns:
+                    x_d[spk, 0] += (rng_d.choice([-1.0, 1.0], ns) * rng_d.uniform(5.0, 9.0, ns)).astype(np.float32)
+                ph = "SPIKES  "
+            elif t_i < 40:
+                n_sab = max(1, min(N_d, max(1, tool.N_pad // tool.K) // 5))
+                x_d[:n_sab, 0] += np.float32(3.0)
+                x_d[:n_sab, 1] -= np.float32(2.5)
+                ph = "SABOTAGE"
+            else:
+                k = t_i - 39
+                x_d *= np.float32(1.0 + 0.03 * k)
+                x_d[:, 0] += np.float32(0.09 * k)
+                ph = "CASCADE "
+            r = tool.tick(x_d)
+            if t_i in (10, 19, 25, 39, 43, 50, 59):
+                print(f"  t={t_i:>2} [{ph}] | state={r['command_state']:13s} | soldiers={r['soldier_flagged']:>5}/{N_d} | squads={r['flagged_squads'][:6]}")
+        el_ms = (time.perf_counter() - t1) * 1000.0
+        print(f"  Done: {n_ticks} ticks in {el_ms:.1f} ms ({el_ms/n_ticks:.2f} ms/tick)")
+        sys.exit(0)
 
     with np.load(a.npz, allow_pickle=False) as zf:
         live = zf["live"]

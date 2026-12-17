@@ -1,77 +1,32 @@
-# Horolog Escapement (v4.0.0)
+# Horolog Escapement (`v7.1.0`)
 
-**Standalone, pure mathematical gearing anticipatory + reactive signal-connection diagnostic engine for humans and AI agents.**  
-Freeware / Open-Source (**MIT License**) | Zero ML. Zero training. Zero GPU. Pure NumPy + Python stdlib.
+Standalone, **100% pure mathematical gearing** signal-connection diagnostic engine (zero ML, zero training, zero GPU — pure NumPy + Python stdlib).
 
-Named after the escapement in a mechanical horolog—the piece that turns raw motion into a diagnosable heartbeat—**Horolog Escapement** catches impending failures **35–92+ ticks AHEAD of threshold breach or collapse** (Tier-1 Early Warning) and confirms active faults **30–78%+ faster** than Rolling-Z, EWMA, and CUSUM (Tier-2 Fault Alerts).
+Created by **Christopher Daniel Kelley** & **Soren**.
 
----
+## What's New in `v7.1.0` (`v4.1.0` -> `v7.1.0`)
 
-## Pure Mathematical Gearing Architecture (v4.0.0)
+- **`MonolithHorolog` (`horolog_monolith.py`) — Single-Sort Pure-NumPy Kernel:**
+  - Replaces `np.median` + `np.quantile` with exact single-sort pure-NumPy kernels (`_fast_sq_med_q85 = 4.99x` faster, `max_diff = 4.77e-07`).
+  - Pushes **`4,096,000` live gears** (`819,200` streams, `51,200` brains, `3,200` Officers, `200` Generals, `1` Marshal) to **`16.88M gear-ticks/s`** (`1.76x` faster, `fit 7.62s`, `764.9 MB` peak RSS) while preserving **`160/160` replay-loop (`0` FP)** and **`0/16` raw storm cascades**.
+- **Hierarchical Command (`escapement_command.py`):** Multi-tier Marshal -> General -> Officer -> Brain fractal supervision built cleanly on top of pure-math gearing.
+- **`FractalEscapementArmy` (`escapement_v6.py`) & `EscapementOne` (`escapement_one.py`):** Runs `B` completely autonomous `EscapementOne` brains simultaneously in pure vectorized NumPy `float32` SIMD with zero external Horolog dependency.
+  - Internal `NaN`/`Inf` and zero-variance calm guards inside both `FractalEscapementArmy` and `SpatialHealthGuard`.
+- **Hardened `SpatialHealthGuard` (`v6.3.0` -> `v6.6.0`, 100% Pure Math):**
+  - Per-site vectorized spatial cancellation & Cross-Channel Gain-Ratio Guard (`93.2%` `2.2x` / `99.2%` `0.3x` catch at `0.04%` FP on `100,000` streams inside a `+10σ` storm — `309x` FP cut vs `v6.5.0`).
+  - Common-mode storm cancellation (`55 -> 1` false `FLEET_CASCADE` under `+10.46σ / -8.48σ` waves), `9/9` defects caught (`0/1,591` FP), `16/16` blinded streams caught, `NaN`/`Inf` isolation (`160 -> 0`), ramp-spoof & freeze guards (`8/8`, `0/152` FP), and lag-1 clock-slip guard.
+- **`horolog_escapement.py` (`v5.1.0`):** **`19/19` selftest PASS**.
 
-### Tier 1 — Anticipatory Pre-Failure Horizon (`Gear P`, $O(1)$ per tick)
-Bartlett long-run-variance-normalized bounded quadratic-ratio CUSUMs catch loss of dynamical resilience **before** the crash or hard-limit breach:
-- **`PRE_CRITICAL_SLOWING`**: Collapse of scale-invariant first-difference ratio $(z_t - z_{t-1})^2 / (z_t^2 + z_{t-1}^2 + 0.5)$ as recovery rate $\lambda \to 0$ before fold/tipping bifurcations.
-- **`PRE_COHERENCE_EROSION`**: Rise of scale-invariant cross-channel divergence $(z_{t,0} - \text{sgn}(r_0) z_{t,1})^2 / (z_{t,0}^2 + z_{t,1}^2 + 0.5)$ before total link/sensor decoupling.
-- **`PRE_VAR_DESTAB`**: Upward log-energy $\log(1 + z_t^2)$ destabilization (heavy-tail safe).
-- **`PRE_TRAJECTORY_DRIFT` + `eta_ticks_to_bound`**: Bartlett-normalized pre-breach drift with deterministic linear first-passage countdown to `hard_bounds`.
-
-### Tier 2 — Confirmed Fault Detection (`Gears 0, 1, 2, 4` & Batch `diagnose_windows`)
-- **Gear 0 (Micro-Shock & Life-Safety)**: 4-tick Hard-Limit Breach (enforced before flatline/symmetry checks), calm-calibrated 16-tick Flatline (auto-disabled if calm naturally idles flat), Joint Global-Record + Local-Shock Gate, and 2-tick Sustained Shock Gate.
-- **Gear 1 (Fast 16/24/32-Tick Structural & Symmetry Locks)**: Self-periodicity-guarded 24-tick inner-product Symmetry Lock (Exact Replay / Polarity Flip / Time-Reverse), 32-tick Cross-Channel Coupling Break, 16-tick Median Kinetic Burst, and 32-tick Directed Multi-Lag Structural Departure.
-- **Gear 2 & 4 (Macro Drift & Fleet Cohort)**: Calm-calibrated EWMA ($\lambda = 0.20$), two-sided Page's CUSUM ($k = 0.5$), and Fleet Cohort Resonance ($\ge 3$ units in correlated sub-threshold stress).
-
----
-
-## Verified Benchmarks (v4.0.0)
-
-### 1. Anticipatory Pre-Failure Gauntlet (Catching Impending Failures AHEAD of Breach @ `t=140`)
-Strictly causal, zero ML, self-calibrated on 256-tick calm prefix:
-
-| Pre-Failure Domain | Best Standard Monitor (Before Breach) | Escapement `v4.0.0` Gear P (Before Breach) | Advance Lead Time | Healthy FPs |
-|---|---|---|---|---|
-| **Pure Critical Slowing (Tipping Bifurcation)** | EWMA: `3/6` (`50%`, `1/18` FP) | **`6/6` (`100%`, `+50.0%` recall)** | **`35.7t` AHEAD** | **`0/18`** |
-| **Industrial / AI-Human Link Erosion** | EWMA: `2/6` (`33%`, `5/18` FP) | **`6/6` (`100%`, `+66.7%` recall)** | **`69.7t` AHEAD** | **`4/18`** |
-| **Zero-Mean Queue Thrashing (Cloud OOM)** | CUSUM: `6/6` (`3/18` FP) | **`6/6` (`100%`)** | **`56.7t` AHEAD** | `4/18` |
-| **Clinical Pre-Hypoxia Drift (SpO2 → 90%)** | EWMA: `6/6` (`4/18` FP) | **`6/6` (`100%`)** | **`92.5t` AHEAD** | **`3/18`** |
-
-### 2. 72-Stream Real-World Causal Streaming Race (Tier-2 Alerts vs. Rolling-Z / EWMA / CUSUM)
-| Real-World Fleet | Best Standard Baseline | Escapement `v4.0.0` | Speed Gain | Misses | Healthy FPs |
-|---|---|---|---|---|---|
-| **AWS CloudWatch Outages** (`aws_cloud_24`) | EWMA: `28.8t` | **`20.2t`** | **`+30.1%` faster** | **`0/6`** | `6/18` |
-| **AWS Silent Microservice Bugs** (`aws_silent_bugs_24`) | RollZ: `103.5t` | **`53.5t`** | **`+48.3%` faster** | `1/6` | `6/18` |
-| **Emergency Coastal Buoys** (`emergency_buoys_24`, blind) | CUSUM: `89.3t` | **`19.0t`** | **`+78.7%` faster** | **`0/6`** | `7/18` |
-
-### 3. Batch Accuracy Gauntlet (AUROC)
-- **AWS CloudWatch Outages**: `1.0000` | **AWS Silent Bugs**: `1.0000` | **Emergency Buoys (Blind)**: `0.9630`
-- **Clinical Bedside**: `0.9815` | **AI-Human Link Watchdog**: `0.8704` | **Industrial SCADA**: `1.0000`
-
----
-
-## Quick Start
+## Quick Verification
 
 ```bash
-# Run built-in 15-check anticipatory + reactive self-test
 python3 horolog_escapement.py selftest
-
-# Diagnose an aligned .npz dataset (key 'live' shape [S, N, T, C])
-python3 horolog_escapement.py diagnose path/to/data.npz --step 3 --top 10
+python3 escapement_one.py
+python3 escapement_v6.py
+python3 escapement_command.py
+python3 horolog_monolith.py
 ```
 
-```python
-from horolog_escapement import FastMultiGearStream
+## License
 
-stream = FastMultiGearStream(n_primaries=24, n_channels=2, hard_bounds={0: (90.0, None)})
-stream.fit_baseline(calm_data)  # shape (24, 256, 2)
-
-for t in range(live_data.shape[1]):
-    report = stream.step_tick(live_data[:, t, :])
-    if report["early_warning_count"]:
-        print("EARLY WARNING (pre-failure):", report["early_warnings"])
-    if report["alert_count"] or report["cohort_resonance_alert"]:
-        print("CONFIRMED ALERT:", report["alerts"])
-```
-
----
-
-*RESEARCH & DIAGNOSTIC UTILITY — NOT AN FDA-CLEARED OR CERTIFIED LIFE-SAFETY DEVICE.*
+MIT License — see `LICENSE`.
