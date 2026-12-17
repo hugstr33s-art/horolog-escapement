@@ -1,5 +1,5 @@
 """
-Horolog Escapement — TsunamiBandpassGear v9.0.0 (Health Watchdog + CoincidenceGate + MeteoCrossGate v3 + CoastAlertFusion).
+Horolog Escapement — TsunamiBandpassGear v9.1.0 (Health Watchdog + CoincidenceGate + MeteoCrossGate v4 + CoastAlertFusion).
 MIT License | 100% Pure Mathematical Gearing (NumPy + stdlib only, zero ML, zero GPU).
 
 SAFETY POSITIONING:
