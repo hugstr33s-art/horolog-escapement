@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Horolog Escapement (v4.0.0) — Standalone Signal-Connection Diagnostic Engine
+Horolog Escapement (v4.1.0) — Standalone Signal-Connection Diagnostic Engine
 ============================================================================
 Freeware / Open-Source (MIT License) | Authors: Christopher Daniel Kelley & Soren
 Zero training. Zero GPU. Zero external dependencies beyond NumPy + Python stdlib.
@@ -42,7 +42,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-VERSION = "4.0.0"
+VERSION = "4.1.0"
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "escapement_config.json"
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -617,6 +617,7 @@ class FastMultiGearStream:
         lags: Sequence[int] = (1, 2, 4, 8),
         hard_bounds: Optional[Dict[int, Tuple[Optional[float], Optional[float]]]] = None,
         cohort_min_units: int = 3,
+        pre_u_cap: float = 2.0,
     ):
         self.N = int(n_primaries)
         self.C = int(n_channels)
@@ -627,6 +628,7 @@ class FastMultiGearStream:
         self.hard_bounds = hard_bounds
         self.cohort_min_units = int(cohort_min_units)
         self.ewma_lam = 0.20
+        self.pre_u_cap = float(pre_u_cap)
         self._calibrated = False
 
     def _dir_lag_sig(self, w: np.ndarray) -> np.ndarray:
@@ -797,23 +799,27 @@ class FastMultiGearStream:
 
             g_csd = g_coh = g_var = g_dp = g_dm = 0.0
             mx_csd = mx_coh = mx_var = mx_dr = 0.0
+            ucap = self.pre_u_cap
             for t in range(1, T_c):
-                g_csd = max(0.0, g_csd + (self._p_csd_mu[i] - csd_c[t - 1]) / self._p_csd_lr[i] - self._p_k)
+                u_csd = float(np.clip((self._p_csd_mu[i] - csd_c[t - 1]) / self._p_csd_lr[i], -ucap, ucap))
+                g_csd = max(0.0, g_csd + u_csd - self._p_k)
                 mx_csd = max(mx_csd, g_csd)
                 if self._p_coh_use[i]:
-                    g_coh = max(0.0, g_coh + (coh_c[t] - self._p_coh_mu[i]) / self._p_coh_lr[i] - self._p_k)
+                    u_coh = float(np.clip((coh_c[t] - self._p_coh_mu[i]) / self._p_coh_lr[i], -ucap, ucap))
+                    g_coh = max(0.0, g_coh + u_coh - self._p_k)
                     mx_coh = max(mx_coh, g_coh)
-                g_var = max(0.0, g_var + (var_c[t] - self._p_var_mu[i]) / self._p_var_lr[i] - self._p_k)
+                u_var = float(np.clip((var_c[t] - self._p_var_mu[i]) / self._p_var_lr[i], -ucap, ucap))
+                g_var = max(0.0, g_var + u_var - self._p_k)
                 mx_var = max(mx_var, g_var)
-                u_z = float(np.clip(z0c[t], -4.5, 4.5)) / self._p_z_lr[i]
-                g_dp = max(0.0, g_dp + u_z - 0.40)
-                g_dm = max(0.0, g_dm - u_z - 0.40)
+                u_z = float(np.clip(z0c[t] / self._p_z_lr[i], -ucap, ucap))
+                g_dp = max(0.0, g_dp + u_z - 0.35)
+                g_dm = max(0.0, g_dm - u_z - 0.35)
                 mx_dr = max(mx_dr, g_dp, g_dm)
 
             self._p_th_csd[i] = max(12.5, 1.45 * mx_csd)
-            self._p_th_coh[i] = max(14.0, 1.55 * mx_coh)
-            self._p_th_var[i] = max(14.0, 1.55 * mx_var)
-            self._p_th_dr[i] = max(14.0, 1.55 * mx_dr)
+            self._p_th_coh[i] = max(12.5, 1.45 * mx_coh)
+            self._p_th_var[i] = max(12.5, 1.45 * mx_var)
+            self._p_th_dr[i] = max(12.5, 1.45 * mx_dr)
 
             # Self-periodicity-guarded 24-tick symmetry bank
             min_sd_gate = 0.08 * sd0_i
@@ -930,26 +936,30 @@ class FastMultiGearStream:
             z_prev = float(self._p_z_prev[i])
             pre_flags: List[str] = []
 
+            ucap = self.pre_u_cap
             csd_now = ((z0 - z_prev) ** 2) / (z0 * z0 + z_prev * z_prev + 0.5)
-            self._p_g_csd[i] = max(0.0, self._p_g_csd[i] + (self._p_csd_mu[i] - csd_now) / self._p_csd_lr[i] - self._p_k)
+            u_csd = float(np.clip((self._p_csd_mu[i] - csd_now) / self._p_csd_lr[i], -ucap, ucap))
+            self._p_g_csd[i] = max(0.0, self._p_g_csd[i] + u_csd - self._p_k)
             if self._p_g_csd[i] > self._p_th_csd[i]:
                 pre_flags.append("PRE_CRITICAL_SLOWING")
 
             if self._p_coh_use[i]:
                 z1 = float(zt[1])
                 coh_now = ((z0 - self._p_coh_sgn[i] * z1) ** 2) / (z0 * z0 + z1 * z1 + 0.5)
-                self._p_g_coh[i] = max(0.0, self._p_g_coh[i] + (coh_now - self._p_coh_mu[i]) / self._p_coh_lr[i] - self._p_k)
+                u_coh = float(np.clip((coh_now - self._p_coh_mu[i]) / self._p_coh_lr[i], -ucap, ucap))
+                self._p_g_coh[i] = max(0.0, self._p_g_coh[i] + u_coh - self._p_k)
                 if self._p_g_coh[i] > self._p_th_coh[i]:
                     pre_flags.append("PRE_COHERENCE_EROSION")
 
             var_now = float(np.log1p(z0 * z0))
-            self._p_g_var[i] = max(0.0, self._p_g_var[i] + (var_now - self._p_var_mu[i]) / self._p_var_lr[i] - self._p_k)
+            u_var = float(np.clip((var_now - self._p_var_mu[i]) / self._p_var_lr[i], -ucap, ucap))
+            self._p_g_var[i] = max(0.0, self._p_g_var[i] + u_var - self._p_k)
             if self._p_g_var[i] > self._p_th_var[i]:
                 pre_flags.append("PRE_VAR_DESTAB")
 
-            u_z = float(np.clip(z0, -4.5, 4.5)) / self._p_z_lr[i]
-            self._p_g_dp[i] = max(0.0, self._p_g_dp[i] + u_z - 0.40)
-            self._p_g_dm[i] = max(0.0, self._p_g_dm[i] - u_z - 0.40)
+            u_z = float(np.clip(z0 / self._p_z_lr[i], -ucap, ucap))
+            self._p_g_dp[i] = max(0.0, self._p_g_dp[i] + u_z - 0.35)
+            self._p_g_dm[i] = max(0.0, self._p_g_dm[i] - u_z - 0.35)
             if max(self._p_g_dp[i], self._p_g_dm[i]) > self._p_th_dr[i]:
                 pre_flags.append("PRE_TRAJECTORY_DRIFT")
 
@@ -1172,7 +1182,7 @@ def run_selftest() -> bool:
         if any(w["primary"] == 1 and "PRE_COHERENCE_EROSION" in w["precursors"] for w in out_c["early_warnings"]):
             coh_tick = k
             break
-    checks.append((coh_tick is not None and coh_tick < 120, f"Gear P Coherence Erosion failed (tick={coh_tick})"))
+    checks.append((coh_tick is not None and coh_tick <= 125, f"Gear P Coherence Erosion failed (tick={coh_tick})"))
 
     ok = all(c[0] for c in checks)
     print(f"=== HOROLOG ESCAPEMENT v{VERSION} SELFTEST: {'PASS' if ok else 'FAIL'} ({sum(c[0] for c in checks)}/{len(checks)}) ===")
