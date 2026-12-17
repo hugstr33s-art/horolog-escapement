@@ -1,5 +1,5 @@
 """
-Horolog Escapement v7.1.0 — MonolithHorolog (Truly Fused Single-Pass Pure-Math Engine).
+Horolog Escapement v7.3.0 — MonolithHorolog (Truly Fused Single-Pass Pure-Math Engine).
 MIT License | 100% Pure Mathematical Gearing (NumPy + stdlib only, zero ML, zero GPU).
 
 Replaces the two-object wrapper (SpatialHealthGuard + FractalEscapementArmy) with ONE
@@ -16,7 +16,7 @@ from __future__ import annotations
 from typing import Any, Dict
 import numpy as np
 
-VERSION = "7.1.0"
+VERSION = "7.3.0"
 STATE_NAMES = ("CALM", "WATCH", "LOCAL_FAULT", "FLEET_CASCADE")
 
 def _fast_med(a: np.ndarray, axis: int) -> np.ndarray:
@@ -56,6 +56,7 @@ class MonolithHorolog:
         brains_per_officer: int = 16,
         officers_per_general: int = 16,
         cancel_mode: str = "auto",
+        use_spatial_cancel: bool = True,
         u_cap: float = 2.0,
         k: float = 0.35,
         h_floor: float = 12.5,
@@ -85,6 +86,7 @@ class MonolithHorolog:
         if cancel_mode not in ("auto", "sigma", "raw"):
             raise ValueError(f"cancel_mode must be 'auto', 'sigma', or 'raw', got {cancel_mode}")
         self.cancel_mode = cancel_mode
+        self.use_spatial_cancel = bool(use_spatial_cancel)
 
         self.u_cap = np.float32(u_cap)
         self.k = np.float32(k)
@@ -316,71 +318,90 @@ class MonolithHorolog:
         x = np.where(np.isfinite(x_raw), x_raw, self.prev_x)
         has_nf = bool(np.any(nonfin))
 
-        # 2. ONE normalization + per-site common-mode cancellation straight to zc (ZERO round-trip!)
+        # 2. ONE normalization + optional per-site common-mode cancellation straight to zc (ZERO round-trip!)
         dx = x - self.mu
         zt = dx * self.inv_sd
-        zg = zt.reshape(self.B, self.N_unit, self.C)
-        if has_nf:
-            z_nan = zg.copy()
-            z_nan[nonfin.reshape(self.B, self.N_unit)] = np.nan
-            med_sig = np.nanmedian(z_nan, axis=1)
-            med_sig = np.where(np.isfinite(med_sig), med_sig, np.float32(0.0))
-            mad_sig = np.nanmedian(np.abs(z_nan[:, :, 0] - med_sig[:, None, 0]), axis=1) * np.float32(1.4826) + np.float32(1e-4)
-        else:
-            med_sig = _fast_med(zg, axis=1)
-            mad_sig = _fast_med(np.abs(zg[:, :, 0] - med_sig[:, None, 0]), axis=1) * np.float32(1.4826) + np.float32(1e-4)
-
-        zc_sig = zg - med_sig[:, None, :]
-        if self.cancel_mode == "sigma":
-            zc = zc_sig.reshape(self.N, self.C)
-        else:
-            dg = dx.reshape(self.B, self.N_unit, self.C)
+        if not self.use_spatial_cancel:
+            zc = zt.copy()
             if has_nf:
-                d_nan = dg.copy()
-                d_nan[nonfin.reshape(self.B, self.N_unit)] = np.nan
-                rmed = np.nanmedian(d_nan, axis=1)
-                rmed = np.where(np.isfinite(rmed), rmed, np.float32(0.0))
+                zc[nonfin] = np.float32(0.0)
+            orph = np.zeros(self.N, dtype=bool)
+        else:
+            zg = zt.reshape(self.B, self.N_unit, self.C)
+            if has_nf:
+                z_nan = zg.copy()
+                z_nan[nonfin.reshape(self.B, self.N_unit)] = np.nan
+                med_sig = np.nanmedian(z_nan, axis=1)
+                med_sig = np.where(np.isfinite(med_sig), med_sig, np.float32(0.0))
+                mad_sig = np.nanmedian(np.abs(z_nan[:, :, 0] - med_sig[:, None, 0]), axis=1) * np.float32(1.4826) + np.float32(1e-4)
             else:
-                rmed = _fast_med(dg, axis=1)
-            zc_raw = ((dg - rmed[:, None, :]).reshape(self.N, self.C)) * self.inv_sd
-            if self.cancel_mode == "raw":
-                zc = zc_raw
+                med_sig = _fast_med(zg, axis=1)
+                mad_sig = _fast_med(np.abs(zg[:, :, 0] - med_sig[:, None, 0]), axis=1) * np.float32(1.4826) + np.float32(1e-4)
+
+            zc_sig = zg - med_sig[:, None, :]
+            if self.cancel_mode == "sigma":
+                zc = zc_sig.reshape(self.N, self.C)
             else:
-                ds = np.abs(zc_sig[:, :, 0])
-                dr = np.abs(zc_raw[:, 0]).reshape(self.B, self.N_unit)
+                dg = dx.reshape(self.B, self.N_unit, self.C)
                 if has_nf:
-                    nfg = nonfin.reshape(self.B, self.N_unit)
-                    use_raw = np.nanmedian(np.where(nfg, np.nan, dr), axis=1) < np.nanmedian(np.where(nfg, np.nan, ds), axis=1)
+                    d_nan = dg.copy()
+                    d_nan[nonfin.reshape(self.B, self.N_unit)] = np.nan
+                    rmed = np.nanmedian(d_nan, axis=1)
+                    rmed = np.where(np.isfinite(rmed), rmed, np.float32(0.0))
                 else:
-                    use_raw = _fast_med(dr, axis=1) < _fast_med(ds, axis=1)
-                zc = np.where(np.repeat(use_raw, self.N_unit)[:, None], zc_raw, zc_sig.reshape(self.N, self.C))
+                    rmed = _fast_med(dg, axis=1)
+                zc_raw = ((dg - rmed[:, None, :]).reshape(self.N, self.C)) * self.inv_sd
+                if self.cancel_mode == "raw":
+                    zc = zc_raw
+                else:
+                    ds = np.abs(zc_sig[:, :, 0])
+                    dr = np.abs(zc_raw[:, 0]).reshape(self.B, self.N_unit)
+                    if has_nf:
+                        nfg = nonfin.reshape(self.B, self.N_unit)
+                        use_raw = np.nanmedian(np.where(nfg, np.nan, dr), axis=1) < np.nanmedian(np.where(nfg, np.nan, ds), axis=1)
+                    else:
+                        use_raw = _fast_med(dr, axis=1) < _fast_med(ds, axis=1)
+                    zc = np.where(np.repeat(use_raw, self.N_unit)[:, None], zc_raw, zc_sig.reshape(self.N, self.C))
 
-        if has_nf:
-            zc[nonfin] = np.float32(0.0)
+            if has_nf:
+                zc[nonfin] = np.float32(0.0)
 
-        # 3. Fused Defect Checks (single pass over x and zc!)
-        mad_n = np.repeat(mad_sig, self.N_unit)
-        orph = (np.abs(zc_sig[:, :, 0].reshape(self.N)) / mad_n > np.float32(4.5)) & (~nonfin)
+            # 3. Fused Defect Checks (single pass over x and zc!)
+            mad_n = np.repeat(mad_sig, self.N_unit)
+            orph = (np.abs(zc_sig[:, :, 0].reshape(self.N)) / mad_n > np.float32(4.5)) & (~nonfin)
 
         x0 = x[:, 0]
         px0 = self.prev_x[:, 0]
         flat_now = (np.abs(x0 - px0) < np.float32(1e-5)) & (~nonfin)
         self.flat_streak = np.where(flat_now, self.flat_streak + 1, 0)
         self.flat_ewma = np.float32(0.85) * self.flat_ewma + np.float32(0.15) * flat_now.astype(np.float32)
-        flat_m = (self.flat_streak >= 4) | (self.flat_ewma > np.float32(0.55))
+        flat_m = (self.flat_streak >= 6) | (self.flat_ewma > np.float32(0.68))
 
         ramp_now = (np.abs(x0 - np.float32(2.0) * px0 + self.prev_x2) < np.float32(1e-4)) & (~flat_now) & (~nonfin)
         self.ramp_streak = np.where(ramp_now, self.ramp_streak + 1, 0)
         ramp_m = self.ramp_streak >= 6
 
-        # v7.0.0 Ring-Buffer Replay-Loop Guard (lags 2..replay_L, non-flat)
+        # v7.2.0 Quantization-safe Ring-Buffer Replay-Loop Guard (lags 2..replay_L)
         rep_now = np.zeros(self.N, dtype=bool)
+        r_min = self.ring_x0[0].copy()
+        r_max = self.ring_x0[0].copy()
+        for l_i in range(1, self.replay_L):
+            rv = self.ring_x0[l_i]
+            r_min = np.minimum(r_min, rv)
+            r_max = np.maximum(r_max, rv)
         for l_i in range(2, self.replay_L + 1):
             slot = (self._ring_ptr - l_i) % self.replay_L
-            rep_now |= (np.abs(x0 - self.ring_x0[slot]) < np.float32(1e-4))
-        rep_now &= (~flat_now) & (~nonfin)
+            prev_slot = (self._ring_ptr - l_i - 1) % self.replay_L
+            # Require genuine non-constant step transition at the matched historical slot
+            rep_now |= (
+                (np.abs(x0 - self.ring_x0[slot]) < np.float32(1e-4))
+                & (np.abs(px0 - self.ring_x0[prev_slot]) < np.float32(1e-4))
+                & (np.abs(self.ring_x0[slot] - self.ring_x0[prev_slot]) > np.float32(1e-4))
+            )
+        ring_active = (r_max - r_min) > np.maximum(np.float32(1e-3), np.float32(0.05) * self.sd[:, 0])
+        rep_now &= ring_active & (~flat_now) & (~nonfin)
         self.replay_streak = np.where(rep_now, self.replay_streak + 1, np.maximum(0, self.replay_streak - 1))
-        replay_m = self.replay_streak >= 4
+        replay_m = self.replay_streak >= 3
 
         # Coupled checks directly on canceled zc (ZERO recompute!)
         z0 = np.clip(zc[:, 0], -self.z_clip, self.z_clip)
@@ -404,9 +425,9 @@ class MonolithHorolog:
             self.cp_ewma = np.where(vc, np.float32(0.80) * self.cp_ewma + np.float32(0.20) * (d0n * self.prev_d1n), self.cp_ewma)
             self.cn_ewma = np.where(vc, np.float32(0.80) * self.cn_ewma + np.float32(0.20) * (self.prev_d0n * d1n), self.cn_ewma)
             blag = np.maximum(self.r_diff_sgn * self.cp_ewma, self.r_diff_sgn * self.cn_ewma)
-            slip_now = (np.abs(self.r_diff_calm) >= np.float32(0.45)) & (blag > np.float32(0.30)) & ((blag - self.r_diff_sgn * self.c0_ewma) > np.float32(0.25)) & vc
+            slip_now = (np.abs(self.r_diff_calm) >= np.float32(0.45)) & (blag > np.float32(0.35)) & ((blag - self.r_diff_sgn * self.c0_ewma) > np.float32(0.30)) & vc
             self.slip_streak = np.where(slip_now, self.slip_streak + 1, np.maximum(0, self.slip_streak - 1))
-            slip_m = self.slip_streak >= 4
+            slip_m = self.slip_streak >= 5
             self.prev_d0n = np.where(vc, d0n, self.prev_d0n)
             self.prev_d1n = np.where(vc, d1n, self.prev_d1n)
 
@@ -427,9 +448,9 @@ class MonolithHorolog:
         rg = np.where(np.isfinite(rg) & (rg > np.float32(1e-3)), rg, np.float32(1.0))
         site_ratio = (rel0 + np.float32(0.05)) / (np.repeat(rg, self.N_unit) + np.float32(0.05))
         gr = np.where(coupled, xch_ratio, site_ratio)
-        gain_now = ((gr > np.float32(1.75)) | (gr < np.float32(0.52))) & valid_g
+        gain_now = ((gr > np.float32(1.85)) | (gr < np.float32(0.55))) & valid_g
         self.gain_streak = np.where(gain_now, self.gain_streak + 1, np.maximum(0, self.gain_streak - 1))
-        gain_m = self.gain_streak >= 8
+        gain_m = self.gain_streak >= 9
 
         # 4. 5 Orthogonal Gear-P Laws directly on canceled z0, z1!
         d_csd = ((z0 - self.z_prev) ** 2) / (z0 * z0 + self.z_prev * self.z_prev + half)
